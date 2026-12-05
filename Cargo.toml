@@ -8,11 +8,6 @@ members = [
 # a path dependency by qfz3-engine, not as a workspace member here.
 resolver = "2"
 
-[workspace.package]
-edition = "2021"
-authors = ["modhalaali"]
-license = "MIT"
-
 [profile.release]
 opt-level = 3
 lto = true

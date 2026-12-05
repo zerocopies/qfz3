@@ -17,6 +17,7 @@ use crate::generate::{
 use crate::gguf::{GgufHeader, GgufValue};
 use crate::graph::ForwardPass;
 use crate::loader::MappedModel;
+use crate::logits::SamplingConfig;
 use crate::tokenizer::Tokenizer;
 
 /// Why generation stopped. Surfacing MaxTokens explicitly kills the
@@ -44,10 +45,18 @@ pub struct Engine {
     model: MappedModel,
     pub system_prompt: String,
     pub context_len: usize,
+    /// Sampling configuration applied to every generation. Defaults to
+    /// `SamplingConfig::default()`; override with `set_sampling`.
+    pub sampling: SamplingConfig,
+    /// Fixed RNG seed for reproducible sampling. None = seed from system time.
+    pub seed: Option<u64>,
     turn_count: usize,
     /// Raw user-message text for each turn, used by sliding-window eviction
     /// to rebuild the prompt from recent context when the KV cache would overflow.
     turn_messages: Vec<String>,
+    /// Exact token length of each turn as it sits in the KV cache. Drives
+    /// eviction decisions; never an estimate.
+    turn_token_counts: Vec<usize>,
 }
 
 impl Engine {
@@ -57,6 +66,17 @@ impl Engine {
         model_path: &str,
         context_len: usize,
         system_prompt: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::load_with_threads(model_path, context_len, system_prompt, None)
+    }
+
+    /// Like `load`, but overrides the CPU-backend thread count. `None` pins to
+    /// the machine's physical core count.
+    pub fn load_with_threads(
+        model_path: &str,
+        context_len: usize,
+        system_prompt: Option<&str>,
+        n_threads: Option<usize>,
     ) -> Result<Self, String> {
         let path = PathBuf::from(model_path);
 
@@ -74,20 +94,37 @@ impl Engine {
         let model = MappedModel::load(&path).map_err(|e| format!("mmap model: {}", e))?;
         let tokenizer =
             build_tokenizer_from_header(&header).map_err(|e| format!("tokenizer: {}", e))?;
-        let fwd = ForwardPass::new(&model, context_len as i64)
+        let fwd = ForwardPass::with_threads(&model, context_len as i64, n_threads)
             .map_err(|e| format!("forward pass: {}", e))?;
 
         Ok(Engine {
             fwd,
             tokenizer,
             model,
-            system_prompt: system_prompt
-                .unwrap_or("You are Buzz, a private AI assistant that runs locally on the user's own device. You were not made by OpenAI or any other company that trains cloud AI models — you are an open-weight model running entirely offline. If asked who made you or what you are, say you are Buzz, running locally.")
-                .to_string(),
+            system_prompt: system_prompt.unwrap_or("").to_string(),
             context_len,
+            sampling: SamplingConfig::default(),
+            seed: None,
             turn_count: 0,
             turn_messages: Vec::new(),
+            turn_token_counts: Vec::new(),
         })
+    }
+
+    /// Override sampling for all subsequent generations.
+    pub fn set_sampling(&mut self, sampling: SamplingConfig) {
+        self.sampling = sampling;
+    }
+
+    /// Model name from GGUF metadata, or "qfz3-local" if absent.
+    pub fn model_name(&self) -> &str {
+        self.model.header.model_name().unwrap_or("qfz3-local")
+    }
+
+    /// Fix the sampling RNG seed for reproducible outputs. `None` re-seeds
+    /// from system time on each generation.
+    pub fn set_seed(&mut self, seed: Option<u64>) {
+        self.seed = seed;
     }
 
     /// Compute prompt token ids for this turn, evicting old turns from the
@@ -105,40 +142,34 @@ impl Engine {
         let max_output = (self.context_len as f64 * 0.25) as usize;
         let available = self.context_len.saturating_sub(max_output);
 
-        // Rough estimate: count how many tokens the current prompt history
-        // occupies in the KV cache.  For follow-up turns the size is
-        // approximately the encoded message + framing tokens (~8).
-        fn estimate_tokens(msg: &str) -> usize {
-            msg.len() / 4 + 16
-        }
-
-        let used: usize = self
-            .turn_messages
-            .iter()
-            .map(|m| estimate_tokens(m))
-            .sum();
+        // Exact token counts of turns already in the KV cache — no estimates.
+        let used: usize = self.turn_token_counts.iter().sum();
         let needed = turn_ids.len();
 
         if used + needed <= available {
             self.turn_messages.push(prompt.to_string());
+            self.turn_token_counts.push(needed);
             self.turn_count += 1;
             return Ok(turn_ids);
         }
 
-        // Sliding window: drop oldest messages until remaining + new fits.
-        let mut keep_idx = 0;
+        // Sliding window: drop oldest turns until the kept ones (exact counts)
+        // plus the new turn fit.
+        let n_turns = self.turn_token_counts.len();
+        let mut keep_from = n_turns;
         let mut total = needed;
-        for (i, msg) in self.turn_messages.iter().enumerate().rev() {
-            let est = estimate_tokens(msg);
-            if total + est > available {
+        while keep_from > 0 {
+            let count = self.turn_token_counts[keep_from - 1];
+            if total + count > available {
                 break;
             }
-            total += est;
-            keep_idx = i;
+            total += count;
+            keep_from -= 1;
         }
 
-        let dropped = keep_idx;
-        let kept_messages: Vec<String> = self.turn_messages.drain(keep_idx..).collect();
+        let dropped = n_turns - keep_from;
+        let kept_messages: Vec<String> = self.turn_messages.drain(keep_from..).collect();
+        self.turn_token_counts.drain(keep_from..);
 
         eprintln!(
             "[Z.1] context full — dropping {} old turn(s), rebuilding with {} prior turn(s) + new prompt",
@@ -148,6 +179,7 @@ impl Engine {
 
         // Rebuild the full token sequence from scratch using raw messages
         self.turn_messages.clear();
+        self.turn_token_counts.clear();
         self.turn_count = 0;
         self.fwd.reset_kv();
 
@@ -160,6 +192,7 @@ impl Engine {
                 build_followup_chat_tokens(msg, &self.tokenizer)
             };
             self.turn_messages.push(msg.clone());
+            self.turn_token_counts.push(ids.len());
             self.turn_count += 1;
             // We collect but DON'T prefill here — will prefill as one batch
             full_ids.extend_from_slice(&ids);
@@ -168,6 +201,7 @@ impl Engine {
         // Add the new turn
         full_ids.extend_from_slice(&turn_ids);
         self.turn_messages.push(prompt.to_string());
+        self.turn_token_counts.push(needed);
         self.turn_count += 1;
 
         // Over-approximation safety: if the rebuilt sequence still doesn't fit,
@@ -178,10 +212,12 @@ impl Engine {
                 full_ids.len(),
             );
             self.turn_messages.clear();
+            self.turn_token_counts.clear();
             self.turn_count = 0;
             self.fwd.reset_kv();
             let fresh = build_chat_tokens(prompt, &self.tokenizer);
             self.turn_messages.push(prompt.to_string());
+            self.turn_token_counts.push(fresh.len());
             self.turn_count += 1;
             return Ok(fresh);
         }
@@ -242,6 +278,8 @@ impl Engine {
 
         let cfg = GenerateConfig {
             max_new_tokens: max_tokens.max(1) as usize,
+            sampling: self.sampling.clone(),
+            seed: self.seed,
             context_len: self.context_len,
             print_timing: false,
             ..Default::default()
@@ -274,10 +312,12 @@ impl Engine {
         Ok((out.text, out.completion_tokens as i32))
     }
 
-    /// Clear conversation state (KV cache + turn counter).
+    /// Clear conversation state (KV cache + turn history).
     pub fn reset(&mut self) {
         self.fwd.reset_kv();
         self.turn_count = 0;
+        self.turn_messages.clear();
+        self.turn_token_counts.clear();
     }
 
     /// Back-compat no-op: resources are freed on drop by their owners.

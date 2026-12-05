@@ -20,6 +20,8 @@ pub enum LogitError {
     EmptyLogits,
     InvalidTemperature(f32),
     InvalidTopP(f32),
+    InvalidMinP(f32),
+    InvalidTopK(usize),
 }
 
 impl fmt::Display for LogitError {
@@ -31,6 +33,8 @@ impl fmt::Display for LogitError {
             Self::EmptyLogits => write!(f, "logit slice is empty"),
             Self::InvalidTemperature(t) => write!(f, "temperature must be > 0.0, got {t}"),
             Self::InvalidTopP(p) => write!(f, "top_p must be in (0.0, 1.0], got {p}"),
+            Self::InvalidMinP(p) => write!(f, "min_p must be in [0.0, 1.0], got {p}"),
+            Self::InvalidTopK(k) => write!(f, "top_k must be >= 1, got {k}"),
         }
     }
 }
@@ -132,6 +136,8 @@ pub struct SamplingConfig {
     pub top_k: Option<usize>,
     /// Repeat penalty applied to recently seen tokens. 1.0 = no penalty.
     pub repeat_penalty: f32,
+    /// Min-p filter: keep tokens with prob >= min_p * max_prob. 0.0 = disabled.
+    pub min_p: f32,
 }
 
 impl Default for SamplingConfig {
@@ -141,6 +147,7 @@ impl Default for SamplingConfig {
             top_p: 0.9,
             top_k: Some(40),
             repeat_penalty: 1.1,
+            min_p: 0.0,
         }
     }
 }
@@ -152,6 +159,12 @@ impl SamplingConfig {
         }
         if self.top_p <= 0.0 || self.top_p > 1.0 {
             return Err(LogitError::InvalidTopP(self.top_p));
+        }
+        if !(0.0..=1.0).contains(&self.min_p) {
+            return Err(LogitError::InvalidMinP(self.min_p));
+        }
+        if self.top_k == Some(0) {
+            return Err(LogitError::InvalidTopK(0));
         }
         Ok(())
     }
@@ -233,6 +246,16 @@ pub fn sample_token(
     let sum: f32 = exps.iter().sum();
     for e in exps.iter_mut() {
         *e /= sum;
+    }
+
+    // 4b. Min-p filter: drop tokens whose probability is below min_p × max_prob.
+    // Applied after softmax (probabilities are relative), before top-p.
+    if cfg.min_p > 0.0 {
+        let max_prob = exps[0];
+        let threshold = cfg.min_p * max_prob;
+        let cutoff = exps.iter().position(|&p| p < threshold).unwrap_or(exps.len());
+        exps.truncate(cutoff);
+        indices.truncate(cutoff);
     }
 
     // 5. Top-p nucleus: keep tokens until cumulative prob ≥ top_p
@@ -333,6 +356,7 @@ mod tests {
             top_p: 1.0,
             top_k: None,
             repeat_penalty: 1.0,
+            min_p: 0.0,
         };
         let mut rng = 12345u64;
         let tok = sample_token(&mut logits, &cfg, &[], &mut rng).unwrap();

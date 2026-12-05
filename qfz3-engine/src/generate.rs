@@ -77,6 +77,8 @@ pub struct GenerateConfig {
     pub print_timing: bool,
     pub add_bos: bool,
     pub chat_template: bool,
+    /// Fixed RNG seed for reproducible sampling. None = seed from system time.
+    pub seed: Option<u64>,
 }
 
 impl Default for GenerateConfig {
@@ -88,6 +90,7 @@ impl Default for GenerateConfig {
             print_timing: true,
             add_bos: true,
             chat_template: true,
+            seed: None,
         }
     }
 }
@@ -206,7 +209,7 @@ fn run_generation_inner(
     let mut logits = fwd.prefill(turn_ids, model)?;
     let prompt_ms = prompt_t0.elapsed().as_secs_f64() * 1000.0;
 
-    let mut rng = rng_seed_from_time();
+    let mut rng = cfg.seed.filter(|&s| s != 0).unwrap_or_else(rng_seed_from_time);
     let mut recent_tokens: Vec<u32> = Vec::new();
     let mut next_token = sample_token(&mut logits, &cfg.sampling, &recent_tokens, &mut rng)?;
     if !quiet && trace_enabled() {

@@ -4,6 +4,7 @@ use std::process;
 
 use qfz3_engine::engine::Engine;
 use qfz3_engine::gguf::GgufHeader;
+use qfz3_engine::server;
 
 const DEFAULT_MODEL: &str = "ai_playground/qwen2.5-coder-3b-q4_K_M.gguf";
 
@@ -14,9 +15,16 @@ struct Args {
     chat: bool,
     bench: bool,
     dump: bool,
+    serve: bool,
     max_tokens: Option<i32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    top_k: Option<usize>,
+    min_p: Option<f32>,
+    repeat_penalty: Option<f32>,
+    seed: Option<u64>,
+    threads: Option<usize>,
+    port: Option<u16>,
     context_len: Option<usize>,
     help: bool,
 }
@@ -38,6 +46,7 @@ fn parse_args() -> Args {
             "--chat" | "-c" => a.chat = true,
             "--bench" | "-b" => a.bench = true,
             "--dump" => a.dump = true,
+            "--serve" => a.serve = true,
             "--help" | "-h" => a.help = true,
             "--max-tokens" | "-n" => {
                 i += 1;
@@ -50,6 +59,30 @@ fn parse_args() -> Args {
             "--top-p" => {
                 i += 1;
                 a.top_p = raw.get(i).and_then(|s| s.parse().ok());
+            }
+            "--top-k" => {
+                i += 1;
+                a.top_k = raw.get(i).and_then(|s| s.parse().ok());
+            }
+            "--min-p" => {
+                i += 1;
+                a.min_p = raw.get(i).and_then(|s| s.parse().ok());
+            }
+            "--repeat-penalty" => {
+                i += 1;
+                a.repeat_penalty = raw.get(i).and_then(|s| s.parse().ok());
+            }
+            "--seed" => {
+                i += 1;
+                a.seed = raw.get(i).and_then(|s| s.parse().ok());
+            }
+            "--threads" => {
+                i += 1;
+                a.threads = raw.get(i).and_then(|s| s.parse().ok());
+            }
+            "--port" => {
+                i += 1;
+                a.port = raw.get(i).and_then(|s| s.parse().ok());
             }
             "--context-len" => {
                 i += 1;
@@ -74,10 +107,17 @@ OPTIONS:
     -m, --model <path>       Path to GGUF model file [default: {DEFAULT_MODEL}]
     -p, --prompt <text>      Single-shot prompt (non-interactive)
     -c, --chat               Interactive multi-turn chat REPL
+        --serve              Run an OpenAI-compatible HTTP API on 127.0.0.1
+        --port <N>           Port for --serve [default: 8080]
     -b, --bench              Run benchmark harness
     -n, --max-tokens <N>     Max tokens to generate [default: 512]
     -t, --temperature <f>    Sampling temperature [default: 0.7]
         --top-p <f>          Nucleus sampling threshold [default: 0.9]
+        --top-k <N>          Top-k sampling (0 disables) [default: 40]
+        --min-p <f>          Min-p sampling threshold [default: 0 (off)]
+        --repeat-penalty <f> Repetition penalty [default: 1.1]
+        --seed <N>           Fixed RNG seed for reproducible output
+        --threads <N>        CPU threads [default: physical core count]
         --context-len <N>    KV cache context length [default: 4096]
     -h, --help               Print this help
 
@@ -85,15 +125,49 @@ EXAMPLES:
     qfz3 --prompt "Hello, who are you?"
     qfz3 --chat
     qfz3 --bench
+    qfz3 --serve --port 8080
+    curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \\
+      -d '{{"messages":[{{"role":"user","content":"Hello"}}]}}'
     qfz3 -m ai_playground/gemma-2-2b-it-abliterated.Q5_K_M.gguf -p "Explain RLHF"
 "#
     );
 }
 
+fn apply_sampling_flags(engine: &mut Engine, args: &Args) {
+    let mut sampling = engine.sampling.clone();
+    if let Some(t) = args.temperature {
+        if t <= 0.0 {
+            eprintln!("[Z.1] error: --temperature must be > 0");
+            process::exit(2);
+        }
+        sampling.temperature = t;
+    }
+    if let Some(p) = args.top_p {
+        sampling.top_p = p.clamp(0.01, 1.0);
+    }
+    if let Some(k) = args.top_k {
+        sampling.top_k = if k == 0 { None } else { Some(k) };
+    }
+    if let Some(p) = args.min_p {
+        sampling.min_p = p.clamp(0.0, 1.0);
+    }
+    if let Some(p) = args.repeat_penalty {
+        sampling.repeat_penalty = p.max(1.0);
+    }
+    if let Err(e) = sampling.validate() {
+        eprintln!("[Z.1] error: invalid sampling configuration: {e}");
+        process::exit(2);
+    }
+    engine.set_sampling(sampling);
+    engine.set_seed(args.seed);
+}
+
 fn main() {
     let args = parse_args();
 
-    if args.help || (!args.chat && !args.bench && !args.dump && args.prompt.is_none()) {
+    if args.help
+        || (!args.chat && !args.bench && !args.dump && !args.serve && args.prompt.is_none())
+    {
         print_help();
         return;
     }
@@ -123,7 +197,12 @@ fn main() {
     eprint!("[Z.1] Loading {} … ", model_path.display());
     let _ = io::stderr().flush();
 
-    let mut engine = match Engine::load(model_path.to_str().unwrap(), context_len, None) {
+    let mut engine = match Engine::load_with_threads(
+        model_path.to_str().unwrap(),
+        context_len,
+        None,
+        args.threads,
+    ) {
         Ok(e) => {
             eprintln!("OK");
             e
@@ -134,8 +213,7 @@ fn main() {
         }
     };
 
-    // Override sampling if provided
-    // (Engine internally uses defaults; these args affect generation indirectly)
+    apply_sampling_flags(&mut engine, &args);
 
     let max_tokens = args.max_tokens.unwrap_or(512);
 
@@ -180,6 +258,15 @@ fn main() {
                 Err(e) => eprintln!("  run {run}: ERROR {e}"),
             }
             engine.reset();
+        }
+        return;
+    }
+
+    if args.serve {
+        let port = args.port.unwrap_or(8080);
+        if let Err(e) = server::serve(&mut engine, port) {
+            eprintln!("[Z.1] server error: {e}");
+            process::exit(1);
         }
         return;
     }

@@ -25,7 +25,8 @@ Most local inference tools are **wrappers around llama.cpp**. qfz3 is **not**. I
 - **Batched prefill, streaming decode** — all prompt tokens processed in a single graph pass with a causal mask; `Engine::generate_streaming` yields tokens as they're produced instead of returning one complete string.
 - **Arch-aware chat templating** — instruct format (ChatML vs. Llama-3 headers) is detected from what special tokens actually exist in a model's vocab, not hardcoded per-family. Same principle applies throughout: vocab size, rope dimensions, and EOS tokens are all resolved from the model's own metadata rather than assumed. This is also what let Qwen2 support land without per-family special-casing (see [Models supported](#models-supported)).
 - **Real multi-turn with sliding-window eviction** — conversation state (KV cache + turn count) persists across turns; follow-up messages append rather than reprocessing history from scratch. When a conversation grows past the context window, the oldest turns are evicted and the sequence is rebuilt from what remains, instead of hard-failing once the window fills up.
-- **Thread count pinned to physical cores** — the ggml CPU backend is pinned to the machine's physical core count rather than left at ggml's default (which can pick logical/hyperthreaded count). Benchmarked ~6-9% faster decode in back-to-back A/B runs; see `graph.rs` for the measurement.
+- **Thread count pinned to physical cores** — the ggml CPU backend is pinned to the machine's *physical* core count (detected at runtime from the kernel's CPU topology on Linux, falling back to logical parallelism) rather than left at ggml's default, which can pick the hyperthreaded count. Override with `--threads N`. Benchmarked ~6-9% faster decode in back-to-back A/B runs; see `graph.rs` for the measurement.
+- **OpenAI-compatible local server** — `--serve` exposes `POST /v1/chat/completions` (JSON or SSE streaming), `GET /v1/models`, and `GET /health` on `127.0.0.1` only, so anything that speaks the OpenAI API can use qfz3 as a drop-in local backend.
 
 ---
 
@@ -82,12 +83,36 @@ target/release/qfz3-engine -m /path/to/model.gguf --chat
 -m, --model <path>       Path to GGUF model file
 -p, --prompt <text>      Single-shot prompt (non-interactive)
 -c, --chat               Interactive multi-turn chat REPL
+    --serve              Run an OpenAI-compatible HTTP API on 127.0.0.1
+    --port <N>           Port for --serve [default: 8080]
 -b, --bench               Run benchmark harness
 -n, --max-tokens <N>     Max tokens to generate [default: 512]
 -t, --temperature <f>    Sampling temperature [default: 0.7]
     --top-p <f>          Nucleus sampling threshold [default: 0.9]
+    --top-k <N>          Top-k sampling (0 disables) [default: 40]
+    --min-p <f>          Min-p sampling threshold [default: 0 (off)]
+    --repeat-penalty <f> Repetition penalty [default: 1.1]
+    --seed <N>           Fixed RNG seed for reproducible output
+    --threads <N>        CPU threads [default: physical core count]
     --context-len <N>    KV cache context length [default: 4096]
 ```
+
+### OpenAI-compatible server
+
+```bash
+target/release/qfz3-engine -m /path/to/model.gguf --serve --port 8080
+
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Explain KV caching in one paragraph"}], "max_tokens": 256}'
+
+# streaming (SSE)
+curl -sN http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Write a haiku about RAM"}], "stream": true}'
+```
+
+Per-request sampling overrides (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`) are honored in the request body. The API is stateless: send the full message list each time, exactly as you would with any OpenAI-style endpoint. The server binds `127.0.0.1` only — it is a local endpoint, not a network service.
 
 ---
 
@@ -102,9 +127,11 @@ qfz3/
 │   │   ├── engine.rs       — public Engine API (load, generate_streaming, generate_rich, reset), sliding-window turn eviction
 │   │   ├── loader.rs      — GGUF loader + zero-copy mmap
 │   │   ├── tokenizer.rs   — BPE tokenizer, vocab-derived special tokens
-│   │   ├── logits.rs      — sampling (temperature, top-p, repetition penalty)
+│   │   ├── logits.rs      — sampling (temperature, top-p, top-k, min-p, repetition penalty, seed)
 │   │   ├── gguf.rs        — GGUF format parser
 │   │   ├── ggml_ffi.rs    — raw ggml bindings
+│   │   ├── threads.rs     — physical-core detection for CPU thread pinning
+│   │   ├── server.rs      — OpenAI-compatible HTTP API (--serve)
 │   │   └── main.rs        — CLI entrypoint
 │   └── Cargo.toml
 ├── vendor/llama.cpp/      — vendored ggml (compute backend, not llama.cpp's model code)
@@ -118,7 +145,7 @@ qfz3 is one component of the **Zero Copies** stack. [buzz-cli](https://github.co
 
 ## Testing & CI
 
-152 tests currently pass across the workspace (unit + stress tests for the tokenizer, mapper, and logits/sampling code). Every push and PR runs, via GitHub Actions:
+183 tests currently pass across the workspace (unit + stress tests for the tokenizer, mapper, logits/sampling, GGUF hardening, and the HTTP server's message flattening/SSE framing). Every push and PR runs, via GitHub Actions:
 
 ```bash
 cargo build --release   # all platforms: ubuntu, macos, windows

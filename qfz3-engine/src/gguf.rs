@@ -13,6 +13,18 @@ use std::path::Path;
 const GGUF_MAGIC: u32 = 0x46554747; // "GGUF" in little-endian
 const SUPPORTED_VERSIONS: [u32; 3] = [1, 2, 3];
 
+// Safety limits for untrusted input: a malformed/hostile GGUF must produce a
+// clean parse error, never a huge allocation, a hang, or a panic.
+const MAX_STRING_LEN: u64 = 4 * 1024 * 1024; // 4 MiB — vocab strings are short; metadata strings longer
+const MAX_ARRAY_LEN: u64 = 64 * 1024 * 1024; // 64M elements — largest vocab arrays are ~260k
+const MAX_KV_PAIRS: u64 = 100_000;
+const MAX_TENSORS: u64 = 1_000_000;
+const MAX_DIMS: usize = 8; // ggml supports up to 4; allow headroom
+
+fn invalid_data(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
 // ── Value types as defined in the GGUF spec ───────────────────────────────────
 #[derive(Debug, Clone, PartialEq)]
 pub enum GgufValue {
@@ -122,9 +134,19 @@ impl GgufHeader {
         } else {
             read_u64(r)?
         };
+        if n_kv > MAX_KV_PAIRS {
+            return Err(invalid_data(format!(
+                "GGUF declares {n_kv} metadata key-value pairs (limit {MAX_KV_PAIRS})"
+            )));
+        }
+        if n_tensors > MAX_TENSORS {
+            return Err(invalid_data(format!(
+                "GGUF declares {n_tensors} tensors (limit {MAX_TENSORS})"
+            )));
+        }
 
         // Metadata key-value pairs
-        let mut metadata = HashMap::with_capacity(n_kv as usize);
+        let mut metadata = HashMap::with_capacity(n_kv.min(1024) as usize);
         for _ in 0..n_kv {
             let key = read_gguf_string(r)?;
             let value = read_gguf_value(r, version)?;
@@ -132,10 +154,16 @@ impl GgufHeader {
         }
 
         // Tensor descriptors
-        let mut tensors = Vec::with_capacity(n_tensors as usize);
+        let mut tensors = Vec::with_capacity(n_tensors.min(4096) as usize);
         for _ in 0..n_tensors {
             let name = read_gguf_string(r)?;
             let n_dims = read_u32(r)? as usize;
+            if n_dims == 0 || n_dims > MAX_DIMS {
+                return Err(invalid_data(format!(
+                    "tensor '{}' declares {n_dims} dimensions (limit {MAX_DIMS})",
+                    name
+                )));
+            }
             let mut dims = vec![0u64; n_dims];
             for d in dims.iter_mut() {
                 *d = if version == 1 {
@@ -154,13 +182,22 @@ impl GgufHeader {
             });
         }
 
-        // Align to 32 bytes to find the start of tensor data.
+        // Align to the declared boundary to find the start of tensor data.
         let pos = r.stream_position()?;
         let alignment = metadata
             .get("general.alignment")
             .and_then(|v| v.as_u32())
             .unwrap_or(32) as u64;
-        let data_offset = pos.div_ceil(alignment) * alignment;
+        if alignment == 0 {
+            return Err(invalid_data(
+                "general.alignment must be non-zero".to_string(),
+            ));
+        }
+        let data_offset = pos
+            .checked_add(alignment - 1)
+            .and_then(|p| p.checked_div(alignment))
+            .and_then(|q| q.checked_mul(alignment))
+            .ok_or_else(|| invalid_data("data offset overflows u64".to_string()))?;
 
         Ok(GgufHeader {
             version,
@@ -251,8 +288,13 @@ fn read_f64<R: Read>(r: &mut R) -> io::Result<f64> {
 }
 
 fn read_gguf_string<R: Read>(r: &mut R) -> io::Result<String> {
-    let len = read_u64(r)? as usize;
-    let mut buf = vec![0u8; len];
+    let len = read_u64(r)?;
+    if len > MAX_STRING_LEN {
+        return Err(invalid_data(format!(
+            "GGUF string length {len} exceeds limit {MAX_STRING_LEN}"
+        )));
+    }
+    let mut buf = vec![0u8; len as usize];
     r.read_exact(&mut buf)?;
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
@@ -277,7 +319,12 @@ fn read_gguf_value<R: Read + Seek>(r: &mut R, version: u32) -> io::Result<GgufVa
             } else {
                 read_u64(r)?
             };
-            let mut arr = Vec::with_capacity(count as usize);
+            if count > MAX_ARRAY_LEN {
+                return Err(invalid_data(format!(
+                    "GGUF array length {count} exceeds limit {MAX_ARRAY_LEN}"
+                )));
+            }
+            let mut arr = Vec::with_capacity(count.min(4096) as usize);
             for _ in 0..count {
                 // Temporarily wrap type_id back so we can recurse.
                 // We do this by writing the elem_type into a local buffer.
@@ -314,5 +361,148 @@ fn read_gguf_value_by_type<R: Read + Seek>(r: &mut R, type_id: u32) -> io::Resul
             io::ErrorKind::InvalidData,
             format!("unsupported array element type {}", other),
         )),
+    }
+}
+
+// ─── Tests: untrusted-input hardening ────────────────────────────────────────
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn le32(v: u32) -> Vec<u8> {
+        v.to_le_bytes().to_vec()
+    }
+    fn le64(v: u64) -> Vec<u8> {
+        v.to_le_bytes().to_vec()
+    }
+    fn gguf_str(s: &str) -> Vec<u8> {
+        let mut v = le64(s.len() as u64);
+        v.extend_from_slice(s.as_bytes());
+        v
+    }
+
+    /// Minimal valid v3 GGUF: magic, version, 0 tensors, no data.
+    /// If `kv` is Some, exactly one metadata key-value pair is declared.
+    fn minimal_header(kv: Option<Vec<u8>>) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        b.extend_from_slice(&le32(3));
+        b.extend_from_slice(&le64(0)); // n_tensors
+        b.extend_from_slice(&le64(if kv.is_some() { 1 } else { 0 }));
+        if let Some(entry) = kv {
+            b.extend_from_slice(&entry);
+        }
+        b
+    }
+
+    fn kv_u32(key: &str, value: u32) -> Vec<u8> {
+        let mut e = gguf_str(key);
+        e.extend_from_slice(&le32(4)); // u32
+        e.extend_from_slice(&le32(value));
+        e
+    }
+
+    fn parse_ok(bytes: Vec<u8>) -> GgufHeader {
+        GgufHeader::parse(&mut Cursor::new(bytes)).expect("should parse")
+    }
+
+    fn parse_err(bytes: Vec<u8>) -> io::Error {
+        GgufHeader::parse(&mut Cursor::new(bytes)).expect_err("should fail")
+    }
+
+    #[test]
+    fn valid_minimal_header_parses() {
+        let h = parse_ok(minimal_header(None));
+        assert_eq!(h.version, 3);
+        assert_eq!(h.n_tensors, 0);
+        assert_eq!(h.tensors.len(), 0);
+    }
+
+    #[test]
+    fn rejects_zero_alignment() {
+        let err = parse_err(minimal_header(Some(kv_u32("general.alignment", 0))));
+        assert!(err.to_string().contains("non-zero"));
+    }
+
+    #[test]
+    fn rejects_oversized_string_length() {
+        let mut kv = gguf_str("test.bad");
+        kv.extend_from_slice(&le32(8)); // string type
+        kv.extend_from_slice(&le64(u64::MAX)); // string length
+        let err = parse_err(minimal_header(Some(kv)));
+        assert!(err.to_string().contains("exceeds limit"));
+    }
+
+    #[test]
+    fn rejects_oversized_array_count() {
+        let mut kv = gguf_str("test.array");
+        kv.extend_from_slice(&le32(9)); // array type
+        kv.extend_from_slice(&le32(0)); // elem type u8
+        kv.extend_from_slice(&le64(u64::MAX)); // count
+        let err = parse_err(minimal_header(Some(kv)));
+        assert!(err.to_string().contains("exceeds limit"));
+    }
+
+    #[test]
+    fn rejects_unknown_value_type() {
+        let mut kv = gguf_str("test.bad");
+        kv.extend_from_slice(&le32(99)); // unknown type
+        let err = parse_err(minimal_header(Some(kv)));
+        assert!(err.to_string().contains("unknown GGUF value type"));
+    }
+
+    #[test]
+    fn rejects_zero_tensor_dims() {
+        let mut b = minimal_header(None);
+        // Declare one tensor with n_dims = 0
+        let tensor_count_pos = 8; // magic(4) + version(4)
+        b[tensor_count_pos..tensor_count_pos + 8].copy_from_slice(&le64(1));
+        b.extend_from_slice(&gguf_str("blk.0.weight"));
+        b.extend_from_slice(&le32(0)); // n_dims = 0
+        let err = parse_err(b);
+        assert!(err.to_string().contains("dimensions"));
+    }
+
+    #[test]
+    fn rejects_excessive_tensor_count() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        b.extend_from_slice(&le32(3));
+        b.extend_from_slice(&le64(u64::MAX)); // n_tensors
+        b.extend_from_slice(&le64(0)); // n_kv
+        let err = parse_err(b);
+        assert!(err.to_string().contains("tensors (limit"));
+    }
+
+    #[test]
+    fn rejects_excessive_kv_count() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        b.extend_from_slice(&le32(3));
+        b.extend_from_slice(&le64(0));
+        b.extend_from_slice(&le64(u64::MAX)); // n_kv
+        let err = parse_err(b);
+        assert!(err.to_string().contains("key-value pairs (limit"));
+    }
+
+    #[test]
+    fn rejects_bad_magic_and_version() {
+        let mut b = b"NOPE".to_vec();
+        b.extend_from_slice(&le32(3));
+        assert!(parse_err(b).to_string().contains("not a GGUF"));
+
+        let mut b = minimal_header(None);
+        b[4..8].copy_from_slice(&le32(99));
+        assert!(parse_err(b).to_string().contains("unsupported GGUF version"));
+    }
+
+    #[test]
+    fn rejects_truncated_input() {
+        let full = minimal_header(None);
+        for cut in [0usize, 4, 9, 15, full.len() - 1] {
+            assert!(GgufHeader::parse(&mut Cursor::new(full[..cut].to_vec())).is_err());
+        }
     }
 }

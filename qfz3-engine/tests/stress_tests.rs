@@ -1311,6 +1311,7 @@ mod logits_stress {
         let mut logits = vec![0.0f32; 1000];
         logits[500] = 1000.0;
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 0.001,
             top_p: 1.0,
             top_k: None,
@@ -1325,6 +1326,7 @@ mod logits_stress {
     fn stress_sample_uniform_distribution() {
         let mut logits = vec![1.0f32; 100];
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 1.0,
             top_p: 1.0,
             top_k: None,
@@ -1351,6 +1353,7 @@ mod logits_stress {
         logits[42] = 100.0;
         logits[99] = 99.0;
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 1.0,
             top_p: 1.0,
             top_k: Some(1),
@@ -1369,6 +1372,7 @@ mod logits_stress {
         let mut logits = vec![0.0f32; 100];
         logits[0] = 100.0;
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 1.0,
             top_p: 0.01,
             top_k: None,
@@ -1387,6 +1391,7 @@ mod logits_stress {
         let mut logits = vec![0.0f32; 100];
         logits[50] = 100.0;
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 100.0,
             top_p: 1.0,
             top_k: None,
@@ -1412,6 +1417,7 @@ mod logits_stress {
         logits[0] = 100.0;
         let recent: Vec<u32> = vec![0, 0, 0, 0, 0];
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 0.1,
             top_p: 1.0,
             top_k: None,
@@ -1438,6 +1444,7 @@ mod logits_stress {
     fn stress_sample_invalid_temperature() {
         let mut logits = vec![1.0f32; 10];
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 0.0,
             top_p: 1.0,
             top_k: None,
@@ -1451,6 +1458,7 @@ mod logits_stress {
     fn stress_sample_invalid_temperature_negative() {
         let mut logits = vec![1.0f32; 10];
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: -1.0,
             top_p: 1.0,
             top_k: None,
@@ -1464,6 +1472,7 @@ mod logits_stress {
     fn stress_sample_invalid_top_p_zero() {
         let mut logits = vec![1.0f32; 10];
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 1.0,
             top_p: 0.0,
             top_k: None,
@@ -1477,6 +1486,7 @@ mod logits_stress {
     fn stress_sample_invalid_top_p_over_one() {
         let mut logits = vec![1.0f32; 10];
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 1.0,
             top_p: 1.5,
             top_k: None,
@@ -1498,6 +1508,7 @@ mod logits_stress {
     fn stress_sample_single_token_vocab() {
         let mut logits = vec![42.0f32];
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 1.0,
             top_p: 1.0,
             top_k: None,
@@ -1512,6 +1523,7 @@ mod logits_stress {
     fn stress_sample_two_token_deterministic() {
         let mut logits = vec![0.0f32, 1000.0];
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 0.001,
             top_p: 1.0,
             top_k: None,
@@ -1562,6 +1574,7 @@ mod logits_stress {
     fn stress_sample_consistency() {
         let mut rng = 0x517cc1b727220a95u64; // non-zero seed
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 0.5,
             top_p: 0.9,
             top_k: Some(10),
@@ -1581,6 +1594,7 @@ mod logits_stress {
     #[test]
     fn stress_sampling_config_validate_all_valid() {
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 0.01,
             top_p: 0.01,
             top_k: Some(1),
@@ -1592,12 +1606,38 @@ mod logits_stress {
     #[test]
     fn stress_sampling_config_validate_boundary() {
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: f32::MIN_POSITIVE,
             top_p: 1.0,
-            top_k: Some(0),
+            top_k: Some(1),
             repeat_penalty: 1.0,
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn stress_sampling_config_rejects_zero_top_k() {
+        // top_k = 0 would underflow the partial-sort index in sample_token
+        let cfg = SamplingConfig {
+            min_p: 0.0,
+            temperature: 1.0,
+            top_p: 0.9,
+            top_k: Some(0),
+            repeat_penalty: 1.0,
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn stress_sampling_config_rejects_out_of_range_min_p() {
+        let cfg = SamplingConfig {
+            min_p: 1.5,
+            temperature: 1.0,
+            top_p: 0.9,
+            top_k: Some(1),
+            repeat_penalty: 1.0,
+        };
+        assert!(cfg.validate().is_err());
     }
 
     // ── Large-scale logits operations ──────────────────────────────────────────
@@ -1621,6 +1661,7 @@ mod logits_stress {
         let vocab_size = 128256;
         let mut logits: Vec<f32> = (0..vocab_size).map(|i| (i as f32).sin()).collect();
         let cfg = SamplingConfig {
+            min_p: 0.0,
             temperature: 0.7,
             top_p: 0.9,
             top_k: Some(40),
@@ -1966,6 +2007,7 @@ mod concurrency_stress {
             top_p: 0.9,
             top_k: Some(40),
             repeat_penalty: 1.1,
+            min_p: 0.0,
         });
 
         let mut handles = vec![];
@@ -2341,6 +2383,7 @@ mod fuzz_stress {
             let top_p = 0.5 + (next_rand(&mut rng) as f32) / (u64::MAX as f32) * 0.5;
 
             let cfg = SamplingConfig {
+            min_p: 0.0,
                 temperature: temp,
                 top_p,
                 top_k: Some(10.min(vocab_size)),
