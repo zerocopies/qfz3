@@ -12,8 +12,8 @@ use anyhow::{bail, Context, Result};
 
 use crate::ggml_ffi::{
     self as ffi, ggml_backend_buffer, ggml_backend_buffer_free, ggml_backend_cpu_buffer_from_ptr,
-    ggml_backend_tensor_alloc, ggml_context, ggml_free, ggml_init, ggml_new_tensor, ggml_set_name,
-    GgmlInitParams, GgmlType,
+    ggml_backend_tensor_alloc, ggml_context, ggml_free, ggml_init, ggml_new_tensor, ggml_nbytes,
+    ggml_set_name, GgmlInitParams, GgmlType,
 };
 use crate::gguf::GgufHeader;
 use crate::mapper::FileMapper;
@@ -107,6 +107,21 @@ impl MappedModel {
             let tensor = unsafe { ggml_new_tensor(ggml_ctx, ggml_type as i32, ndim, ne.as_ptr()) };
             if tensor.is_null() {
                 log::warn!("[Z.1 Loader] ggml_new_tensor null for '{}'.", ti.name);
+                skipped += 1;
+                continue;
+            }
+
+            // End-of-tensor bounds check: the declared shape must fit inside
+            // the mmap. Without this, a corrupted header points tensor data
+            // past the file and inference reads adjacent (unmapped) memory.
+            let tensor_end = tensor_addr + unsafe { ggml_nbytes(tensor) };
+            if tensor_end > mmap_base + file_size {
+                log::warn!(
+                    "[Z.1 Loader] '{}' ({:.1} MiB at offset {}) extends past end of file, skipping.",
+                    ti.name,
+                    unsafe { ggml_nbytes(tensor) } as f64 / (1024.0 * 1024.0),
+                    ti.offset
+                );
                 skipped += 1;
                 continue;
             }

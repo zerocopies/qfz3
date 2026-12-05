@@ -153,6 +153,10 @@ impl KVCache {
     /// head_dim  — dimension per head (e.g. 128)
     /// n_ctx     — maximum context length
     /// backend   — must be the same backend used by the inference graph
+    ///
+    /// Each K/V tensor gets one extra scratch row at index n_ctx: the
+    /// persistent decode graph copies the current token's K/V there (fixed
+    /// offset, in-graph) so self-attention sees it without a rebuild.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn new(
         n_layers: usize,
@@ -161,7 +165,7 @@ impl KVCache {
         n_ctx: i64,
         backend: ffi::ggml_backend_t,
     ) -> Self {
-        let bytes_per = (n_head_kv * head_dim * n_ctx * 4) as usize; // F32
+        let bytes_per = (n_head_kv * head_dim * (n_ctx + 1) * 4) as usize; // F32
         let total_data = bytes_per * n_layers * 2 + 1024;
 
         // Allocate data in a backend-registered buffer so buffer pointer is non-NULL
@@ -241,50 +245,42 @@ pub struct LlamaGraph {
     pub kv: KVCache,
 
     // ── Persistent decode graph (built once on first decode_one call) ─────────
-    #[allow(dead_code)]
     d_built: bool,
-    #[allow(dead_code)]
     d_inp_ctx: *mut ffi::ggml_context,
-    #[allow(dead_code)]
     d_ctx: *mut ffi::ggml_context,
-    #[allow(dead_code)]
     d_graph: *mut ffi::ggml_cgraph,
-    #[allow(dead_code)]
     d_galloc: ffi::ggml_gallocr_t,
-    #[allow(dead_code)]
     d_inp_buf: ffi::ggml_backend_buffer_t,
-    #[allow(dead_code)]
     d_token: *mut ffi::ggml_tensor,
-    #[allow(dead_code)]
     d_pos: *mut ffi::ggml_tensor,
-    #[allow(dead_code)]
     d_mask: *mut ffi::ggml_tensor,
-    #[allow(dead_code)]
     d_logits: *mut ffi::ggml_tensor,
-    #[allow(dead_code)]
     d_k_out: Vec<*mut ffi::ggml_tensor>,
-    #[allow(dead_code)]
     d_v_out: Vec<*mut ffi::ggml_tensor>,
+    d_disabled: bool,
+    d_verified: bool,
 }
 unsafe impl Send for LlamaGraph {}
 
 impl LlamaGraph {
     pub fn new(model: &MappedModel, n_ctx: i64) -> Result<Self> {
+        Self::with_threads(model, n_ctx, None)
+    }
+
+    /// Like `new`, but overrides the CPU-backend thread count. `None` pins to
+    /// the machine's physical core count (falls back to logical parallelism
+    /// where the OS doesn't expose physical topology).
+    pub fn with_threads(model: &MappedModel, n_ctx: i64, n_threads: Option<usize>) -> Result<Self> {
         let hp = LlamaHparams::from_model(model);
         let backend = unsafe { ffi::ggml_backend_cpu_init() };
         if backend.is_null() {
             bail!("[Z.1 Graph] ggml_backend_cpu_init failed");
         }
-        // Pinned to physical core count (2 on this i5-4300U), not logical/
-        // hyperthreaded count (4). Benchmarked 2026-08-03: 5-run comparison
-        // showed pinned averaging 8.77 tok/s vs 8.26 tok/s unset (~6% faster,
-        // consistent with published guidance that thread count should match
-        // performance cores, not logical threads).
-        // [REMEMBER: pinned to 2 threads after a proper 5-run A/B benchmark showed
-        // ~6-9% faster than the unset default -- a single-run test misleadingly
-        // showed the opposite, don't trust one-shot timing comparisons]
-        unsafe { ffi::ggml_backend_cpu_set_n_threads(backend, 2) };
-        log::info!("[Z.1 Graph] CPU backend threads pinned to 2 (physical cores)");
+        let threads = n_threads
+            .filter(|&n| n >= 1)
+            .unwrap_or_else(crate::threads::detect_physical_cores);
+        unsafe { ffi::ggml_backend_cpu_set_n_threads(backend, threads as c_int) };
+        log::info!("[Z.1 Graph] CPU backend threads pinned to {threads}");
         log::info!(
             "[Z.1 Graph] layers={} embd={} heads={}/{} ff={} rot={} freq_base={}",
             hp.n_layer,
@@ -319,16 +315,19 @@ impl LlamaGraph {
             d_logits: std::ptr::null_mut(),
             d_k_out: Vec::new(),
             d_v_out: Vec::new(),
+            d_disabled: false,
+            d_verified: false,
         })
     }
 
     // ── Build the persistent single-token decode graph ────────────────────────
     //
-    // n_tokens=1, kv_len=n_ctx (fixed). d_mask gates which cache positions
-    // are attended to. K/V for the new token are output tensors — written to
-    // the KV cache by Rust after each execution step.
+    // n_tokens=1, kv_len=n_ctx+1 (fixed: full cache + scratch row for self).
+    // d_mask gates which cache positions are attended to. K/V for the new
+    // token are written into the scratch row (index n_ctx) in-graph before
+    // attention runs, and into the real cache slot (kv_head) by Rust after
+    // execution, for future steps.
 
-    #[allow(dead_code)]
     fn build_decode_graph(&mut self, model: &MappedModel) -> Result<()> {
         let hp = &self.hp;
         let n_ctx = self.kv.n_ctx;
@@ -336,8 +335,8 @@ impl LlamaGraph {
         let n_tokens = 1i64;
         let kv_row_stride = (hp.n_head_kv * hd * 4) as usize;
 
-        // Input buffer: token(4B) + gap + pos(4B) + gap + mask(n_ctx×4B)
-        let mask_bytes = (n_ctx * 4) as usize;
+        // Input buffer: token(4B) + gap + pos(4B) + gap + mask((n_ctx+1)×4B)
+        let mask_bytes = ((n_ctx + 1) * 4) as usize;
         let inp_buf_size = 128 + mask_bytes + 256;
         let inp_buf = unsafe { ffi::ggml_backend_alloc_buffer(self.backend, inp_buf_size) };
         if inp_buf.is_null() {
@@ -369,14 +368,15 @@ impl LlamaGraph {
             ffi::ggml_backend_tensor_alloc(inp_buf, d_pos, (inp_base + 64) as *mut c_void);
         }
 
-        // mask [n_ctx, 1] f32 — added to kq inside soft_max_ext
-        let d_mask = unsafe { ffi::ggml_new_tensor_2d(inp_ctx, 0, n_ctx, 1) };
+        // mask [n_ctx+1, 1] f32 — added to kq inside soft_max_ext; index
+        // n_ctx is the scratch row (self-attention)
+        let d_mask = unsafe { ffi::ggml_new_tensor_2d(inp_ctx, 0, n_ctx + 1, 1) };
         unsafe {
             ffi::ggml_backend_tensor_alloc(inp_buf, d_mask, (inp_base + 128) as *mut c_void);
         }
 
         // Initialise mask: all positions invalid
-        let neg_inf = vec![-10000.0f32; n_ctx as usize];
+        let neg_inf = vec![-10000.0f32; (n_ctx + 1) as usize];
         unsafe {
             ffi::ggml_backend_tensor_set(d_mask, neg_inf.as_ptr() as *const c_void, 0, mask_bytes);
         }
@@ -495,28 +495,69 @@ impl LlamaGraph {
             d_k_out.push(k_flat);
             d_v_out.push(v_flat);
 
-            // Read full KV cache [n_head_kv*hd, n_ctx] — fixed shape every step
+            // Copy the current token's K/V into the fixed scratch row (index
+            // n_ctx) so self-attention sees it. These cpy nodes are expanded
+            // before the attention nodes, so ggml executes them first.
+            let k_scratch = unsafe {
+                ffi::ggml_view_2d(
+                    ctx,
+                    self.kv.k[layer],
+                    hp.n_head_kv * hd,
+                    1,
+                    kv_row_stride,
+                    n_ctx as usize * kv_row_stride,
+                )
+            };
+            let v_scratch = unsafe {
+                ffi::ggml_view_2d(
+                    ctx,
+                    self.kv.v[layer],
+                    hp.n_head_kv * hd,
+                    1,
+                    kv_row_stride,
+                    n_ctx as usize * kv_row_stride,
+                )
+            };
+            let k_cpy = unsafe { ffi::ggml_cpy(ctx, k_flat, k_scratch) };
+            let v_cpy = unsafe { ffi::ggml_cpy(ctx, v_flat, v_scratch) };
+            unsafe {
+                ffi::ggml_build_forward_expand(graph, k_cpy);
+                ffi::ggml_build_forward_expand(graph, v_cpy);
+            }
+
+            // Read the full cache (history + scratch row) as strided 3d views —
+            // zero-copy, same logical layout as forward()'s reshape+permute
+            // chains: K [hd, n_ctx+1, n_head_kv], V [n_ctx+1, hd, n_head_kv].
             let k_cache = self.kv.k[layer];
             let v_cache = self.kv.v[layer];
-            let k_full = unsafe {
-                ffi::ggml_view_2d(ctx, k_cache, hp.n_head_kv * hd, n_ctx, kv_row_stride, 0)
+            let k_perm = unsafe {
+                ffi::ggml_view_3d(
+                    ctx,
+                    k_cache,
+                    hd,
+                    n_ctx + 1,
+                    hp.n_head_kv,
+                    kv_row_stride,
+                    (hd * 4) as usize,
+                    0,
+                )
             };
-            let v_full = unsafe {
-                ffi::ggml_view_2d(ctx, v_cache, hp.n_head_kv * hd, n_ctx, kv_row_stride, 0)
-            };
-
-            let k_3d = unsafe {
-                ffi::ggml_reshape_3d(ctx, ffi::ggml_cont(ctx, k_full), hd, hp.n_head_kv, n_ctx)
-            };
-            let v_3d = unsafe {
-                ffi::ggml_reshape_3d(ctx, ffi::ggml_cont(ctx, v_full), hd, hp.n_head_kv, n_ctx)
+            let v_perm = unsafe {
+                ffi::ggml_view_3d(
+                    ctx,
+                    v_cache,
+                    n_ctx + 1,
+                    hd,
+                    hp.n_head_kv,
+                    kv_row_stride,
+                    (hd * 4) as usize,
+                    0,
+                )
             };
 
             // Attention — mask applied inside soft_max_ext
             let scale = 1.0 / (hd as f32).sqrt();
             let q_perm = unsafe { ffi::ggml_permute(ctx, q, 0, 2, 1, 3) };
-            let k_perm = unsafe { ffi::ggml_cont(ctx, ffi::ggml_permute(ctx, k_3d, 0, 2, 1, 3)) };
-            let v_perm = unsafe { ffi::ggml_cont(ctx, ffi::ggml_permute(ctx, v_3d, 1, 2, 0, 3)) };
 
             let kq = unsafe { ffi::ggml_scale(ctx, ffi::ggml_mul_mat(ctx, k_perm, q_perm), scale) };
             let kq = unsafe { ffi::ggml_soft_max_ext(ctx, kq, d_mask, 1.0, 0.0) };
@@ -612,7 +653,6 @@ impl LlamaGraph {
 
     // ── Execute the persistent decode graph for one token ─────────────────────
 
-    #[allow(dead_code)]
     fn execute_decode(&mut self, token_id: u32, model: &MappedModel) -> Result<Vec<f32>> {
         if !self.d_built {
             self.build_decode_graph(model)?;
@@ -639,12 +679,14 @@ impl LlamaGraph {
             ffi::ggml_backend_tensor_set(self.d_pos, &pos as *const i32 as *const c_void, 0, 4);
         }
 
-        // Update mask: first kv_head positions valid (0.0), rest masked (-1e4)
-        let mask_bytes = (n_ctx * 4) as usize;
-        let mut mask = vec![-10000.0f32; n_ctx as usize];
+        // Update mask: kv_head history positions + scratch row (self) valid,
+        // everything else masked (-1e4)
+        let mask_bytes = ((n_ctx + 1) * 4) as usize;
+        let mut mask = vec![-10000.0f32; (n_ctx + 1) as usize];
         for m in mask.iter_mut().take(kv_head as usize) {
             *m = 0.0;
         }
+        mask[n_ctx as usize] = 0.0;
         unsafe {
             ffi::ggml_backend_tensor_set(
                 self.d_mask,
@@ -736,6 +778,30 @@ impl LlamaGraph {
     // ── Prefill: full prompt, local graph (rebuilt each call) ─────────────────
 
     pub fn forward(&mut self, model: &MappedModel, tokens: &[i32], pos: i32) -> Result<Vec<f32>> {
+        self.forward_impl(model, tokens, pos, false)
+    }
+
+    /// Forward over every position, returning per-position logits. Used by
+    /// speculative verification, which needs a target distribution at each
+    /// drafted position, not just the last.
+    pub fn forward_all(
+        &mut self,
+        model: &MappedModel,
+        tokens: &[i32],
+        pos: i32,
+    ) -> Result<Vec<Vec<f32>>> {
+        let flat = self.forward_impl(model, tokens, pos, true)?;
+        let n_vocab = self.hp.n_vocab as usize;
+        Ok(flat.chunks_exact(n_vocab).map(|c| c.to_vec()).collect())
+    }
+
+    fn forward_impl(
+        &mut self,
+        model: &MappedModel,
+        tokens: &[i32],
+        pos: i32,
+        project_all: bool,
+    ) -> Result<Vec<f32>> {
         let hp = &self.hp;
         let n_tokens = tokens.len() as i64;
         let tok_bytes = n_tokens as usize * 4;
@@ -1038,19 +1104,26 @@ impl LlamaGraph {
             .tensor("output.weight")
             .or_else(|| model.tensor("token_embd.weight"))
             .ok_or_else(|| anyhow::anyhow!("output.weight or token_embd.weight not found"))?;
-        // Slice out the final token's hidden state: cur is [n_embd, n_tokens]
-        let last = unsafe {
-            let row_bytes = ffi::ggml_element_size(cur) * hp.n_embd as usize;
-            ffi::ggml_view_2d(
-                ctx,
-                cur,
-                hp.n_embd,
-                1,
-                row_bytes,
-                row_bytes * (n_tokens as usize - 1),
-            )
+        // project_all=false runs only the final token's hidden state through
+        // the lm_head (prefill cost); true projects every position (speculative
+        // verification needs a distribution per position). cur is [n_embd,
+        // n_tokens]; the projection output is [n_vocab, n_positions].
+        let proj_in = if project_all {
+            cur
+        } else {
+            unsafe {
+                let row_bytes = ffi::ggml_element_size(cur) * hp.n_embd as usize;
+                ffi::ggml_view_2d(
+                    ctx,
+                    cur,
+                    hp.n_embd,
+                    1,
+                    row_bytes,
+                    row_bytes * (n_tokens as usize - 1),
+                )
+            }
         };
-        let logits = unsafe { ffi::ggml_mul_mat(ctx, lm_head, last) };
+        let logits = unsafe { ffi::ggml_mul_mat(ctx, lm_head, proj_in) };
         unsafe {
             ffi::ggml_set_output(logits);
             ffi::ggml_build_forward_expand(graph, logits);
@@ -1090,15 +1163,22 @@ impl LlamaGraph {
         self.kv.head = kv_len.min(self.kv.n_ctx);
 
         let n_vocab = hp.n_vocab as usize;
-        let mut out = vec![0.0f32; n_vocab];
+        let n_proj = if project_all { n_tokens as usize } else { 1 };
+        let mut out = vec![0.0f32; n_vocab * n_proj];
         unsafe {
-            ffi::ggml_backend_tensor_get(logits, out.as_mut_ptr() as *mut c_void, 0, n_vocab * 4);
+            ffi::ggml_backend_tensor_get(
+                logits,
+                out.as_mut_ptr() as *mut c_void,
+                0,
+                n_vocab * n_proj * 4,
+            );
         }
 
         // ── DIAGNOSTIC: argmax of prefill output (Z1_TRACE=1) ───────────────────
         if trace_enabled() {
+            let diag = &out[out.len() - n_vocab..];
             let (amax, mval) =
-                out.iter()
+                diag.iter()
                     .enumerate()
                     .fold(
                         (0usize, f32::MIN),
@@ -1140,13 +1220,80 @@ impl LlamaGraph {
             .map_err(|e| ForwardError::AllocationFailed(e.to_string()))
     }
 
+    /// Single-token decode. Uses the persistent pre-built graph (no rebuild,
+    /// no realloc per step). On the first call, logits are verified against
+    /// the per-call rebuild path; any mismatch permanently falls back, so a
+    /// persistent-graph defect degrades to the proven path instead of
+    /// corrupting generation.
     pub fn decode_one(
         &mut self,
         token_id: u32,
         model: &MappedModel,
     ) -> Result<Vec<f32>, ForwardError> {
-        self.forward(model, &[token_id as i32], self.kv.head as i32)
-            .map_err(|e| ForwardError::AllocationFailed(e.to_string()))
+        if self.d_disabled {
+            return self
+                .forward(model, &[token_id as i32], self.kv.head as i32)
+                .map_err(|e| ForwardError::AllocationFailed(e.to_string()));
+        }
+        let kv_head = self.kv.head;
+        let p_logits = match self.execute_decode(token_id, model) {
+            Ok(l) => l,
+            Err(e) => {
+                log::warn!(
+                    "[Z.1 Decode] persistent graph failed ({}); falling back to per-call graph",
+                    e
+                );
+                self.d_disabled = true;
+                return self
+                    .forward(model, &[token_id as i32], self.kv.head as i32)
+                    .map_err(|e| ForwardError::AllocationFailed(e.to_string()));
+            }
+        };
+        if !self.d_verified {
+            self.d_verified = true;
+            // Re-run the same token through the rebuild path. execute_decode
+            // already wrote this token's K/V at kv_head and advanced head to
+            // kv_head+1; rewinding and re-running forward() rewrites the
+            // identical K/V at the identical slot, so cache state is
+            // consistent whichever result we keep.
+            self.kv.head = kv_head;
+            match self.forward(model, &[token_id as i32], kv_head as i32) {
+                Ok(r_logits) => {
+                    let max_diff = p_logits
+                        .iter()
+                        .zip(r_logits.iter())
+                        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                    let argmax = |v: &[f32]| {
+                        v.iter()
+                            .enumerate()
+                            .fold((0usize, f32::MIN), |(bi, bv), (i, &x)| {
+                                if x > bv { (i, x) } else { (bi, bv) }
+                            })
+                            .0
+                    };
+                    if argmax(&p_logits) != argmax(&r_logits) || max_diff > 0.05 {
+                        log::warn!(
+                            "[Z.1 Decode] parity check failed (max|Δ|={max_diff:.3e}); \
+                             persistent graph disabled"
+                        );
+                        self.d_disabled = true;
+                        return Ok(r_logits);
+                    }
+                    log::info!(
+                        "[Z.1 Decode] parity check passed (max|Δ|={max_diff:.2e}); \
+                         persistent graph active"
+                    );
+                }
+                Err(e) => {
+                    log::warn!(
+                        "[Z.1 Decode] parity rebuild failed ({}); keeping persistent result",
+                        e
+                    );
+                    self.kv.head = (kv_head + 1).min(self.kv.n_ctx);
+                }
+            }
+        }
+        Ok(p_logits)
     }
 }
 
