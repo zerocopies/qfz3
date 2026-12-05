@@ -282,15 +282,15 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_MODEL));
 
     if args.dump {
-        let header = GgufHeader::from_file(&model_path).unwrap();
-        println!(
-            "Version: {}, Tensors: {}, Data offset: {}",
-            header.version, header.n_tensors, header.data_offset
-        );
-        let mut names: Vec<&str> = header.tensors.iter().map(|t| t.name.as_str()).collect();
-        names.sort();
-        for n in &names {
-            println!("  {}", n);
+        match GgufHeader::from_file(&model_path) {
+            Ok(header) => println!("{}", header.build_report()),
+            Err(e) => {
+                eprintln!(
+                    "[Z.1] failed to read GGUF header from {}: {e}",
+                    model_path.display()
+                );
+                std::process::exit(1);
+            }
         }
         return;
     }

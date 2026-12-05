@@ -112,6 +112,13 @@ Run with no arguments on an interactive terminal and you get the dotted light-re
     --json               Constrain output to valid JSON
     --threads <N>        CPU threads [default: physical core count]
     --context-len <N>    KV cache context length [default: 4096]
+    --dump               Print a model compatibility report and exit
+```
+
+Before loading a downloaded GGUF, `--dump` prints the full header, every metadata key, the complete tensor list with quant types (flagging any type id this engine build can't execute), and notes for hybrid-SSM, MTP, and multimodal files:
+
+```bash
+target/release/qfz3-engine --dump -m /path/to/model.gguf
 ```
 
 ### OpenAI-compatible server

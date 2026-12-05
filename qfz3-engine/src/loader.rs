@@ -15,18 +15,8 @@ use crate::ggml_ffi::{
     ggml_backend_tensor_alloc, ggml_context, ggml_free, ggml_init, ggml_new_tensor, ggml_nbytes,
     ggml_set_name, GgmlInitParams, GgmlType,
 };
-use crate::gguf::GgufHeader;
+use crate::gguf::{GgufHeader, custom_type_name};
 use crate::mapper::FileMapper;
-
-/// Well-known GGML type ids from newer/patched llama.cpp ecosystems that this
-/// engine's vendored ggml does not implement.
-fn custom_type_name(id: u32) -> Option<&'static str> {
-    match id {
-        142 => Some("PQ2_0 (PrismML ternary)"),
-        143 => Some("PTQ1_0 (PrismML ternary)"),
-        _ => None,
-    }
-}
 
 /// Reject models whose weights use GGML type ids the vendored ggml can't
 /// interpret. Without this, ggml_new_tensor would assert (or compute garbage

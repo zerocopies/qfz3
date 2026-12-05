@@ -262,6 +262,223 @@ impl GgufHeader {
         log::info!("  Data offset: {} bytes", self.data_offset);
         log::info!("─────────────────────────────────────────────");
     }
+
+    /// Full human-readable model report: header, all scalar metadata, the
+    /// complete tensor list with types, and an engine-compatibility verdict.
+    /// Used by `--dump` to decide whether a downloaded file can run here.
+    pub fn build_report(&self) -> String {
+        let mut out = String::new();
+        let arch = self.architecture().unwrap_or("unknown");
+        out.push_str("\u{2500}\u{2500} GGUF Model Report \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n");
+        out.push_str(&format!("  Version    : {}\n", self.version));
+        out.push_str(&format!(
+            "  Model      : {}\n",
+            self.model_name().unwrap_or("unknown")
+        ));
+        out.push_str(&format!("  Arch       : {arch}\n"));
+        out.push_str(&format!(
+            "  Layers     : {}\n",
+            self.layer_count().unwrap_or(0)
+        ));
+        out.push_str(&format!(
+            "  Context    : {}\n",
+            self.context_length().unwrap_or(0)
+        ));
+        out.push_str(&format!("  Tensors    : {}\n", self.n_tensors));
+        out.push_str(&format!("  Data offset: {} bytes\n", self.data_offset));
+
+        out.push_str("\u{2500}\u{2500} Metadata \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n");
+        let mut keys: Vec<&String> = self.metadata.keys().collect();
+        keys.sort();
+        for key in keys {
+            out.push_str(&format!(
+                "  {:<44} = {}\n",
+                key,
+                format_value(&self.metadata[key])
+            ));
+        }
+
+        out.push_str("\u{2500}\u{2500} Tensors \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n");
+        let mut tensors: Vec<&TensorInfo> = self.tensors.iter().collect();
+        tensors.sort_by(|a, b| a.name.cmp(&b.name));
+        for ti in tensors {
+            let dims = ti
+                .dims
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ty = format!("{} ({})", type_name(ti.ggml_type), ti.ggml_type);
+            let flag = if type_supported(ti.ggml_type) {
+                String::new()
+            } else {
+                "  [unsupported by this engine build]".to_string()
+            };
+            out.push_str(&format!(
+                "  {:<46} [{:>18}] {:<24}{}\n",
+                ti.name, dims, ty, flag
+            ));
+        }
+
+        out.push_str(&self.compatibility_notes(arch));
+        out
+    }
+
+    fn compatibility_notes(&self, arch: &str) -> String {
+        let mut notes = String::new();
+        let mut unsupported_types: Vec<u32> = Vec::new();
+        for ti in &self.tensors {
+            if !type_supported(ti.ggml_type) && !unsupported_types.contains(&ti.ggml_type) {
+                unsupported_types.push(ti.ggml_type);
+            }
+        }
+        notes.push_str("\u{2500}\u{2500} Compatibility \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n");
+        if unsupported_types.is_empty() {
+            notes.push_str("  Weight types: all readable by this engine build\n");
+        } else {
+            notes.push_str(&format!(
+                "  Weight types: {} type id(s) not implemented by this engine build:\n",
+                unsupported_types.len()
+            ));
+            for id in &unsupported_types {
+                let example = self
+                    .tensors
+                    .iter()
+                    .find(|ti| ti.ggml_type == *id)
+                    .map(|ti| ti.name.as_str())
+                    .unwrap_or("?");
+                notes.push_str(&format!(
+                    "    {} (type {id}) \u{2014} e.g. \'{}\'\n",
+                    type_name(*id),
+                    example
+                ));
+            }
+        }
+        let has = |needle: &str| self.tensors.iter().any(|ti| ti.name.contains(needle));
+        if has("ssm_") || has("conv1d") {
+            notes.push_str(
+                "  Hybrid SSM (Mamba / Gated DeltaNet) layers detected \u{2014} this engine \
+                 implements attention-only graphs; not runnable as-is.\n",
+            );
+        }
+        if has("nextn") {
+            notes.push_str(
+                "  MTP / nextn draft head present \u{2014} ignorable: the main model can run \
+                 without it.\n",
+            );
+        }
+        if has("vision_tower") || has("mm.") || has("audio_tower") {
+            notes.push_str(
+                "  Multimodal (vision/audio) tensors present \u{2014} ignorable for text-only \
+                 generation.\n",
+            );
+        }
+        if arch != "llama" && arch != "qwen2" && arch != "qwen2.5" {
+            notes.push_str(&format!(
+                "  Architecture \'{arch}\' has no dedicated compute graph in this engine \
+                 yet \u{2014} weights may load, but generation needs graph support.\n"
+            ));
+        }
+        notes
+    }
+}
+
+/// Well-known GGML type ids from newer/patched llama.cpp ecosystems that this
+/// engine's vendored ggml does not implement.
+pub(crate) fn custom_type_name(id: u32) -> Option<&'static str> {
+    match id {
+        142 => Some("PQ2_0 (PrismML ternary)"),
+        143 => Some("PTQ1_0 (PrismML ternary)"),
+        _ => None,
+    }
+}
+
+/// Name for any GGML type id that can appear in a modern GGUF file, including
+/// ids this engine's vendored ggml build cannot execute. Ids 0\u{2013}30 match the
+/// vendored header; 34+ follow current upstream ggml.
+pub fn type_name(id: u32) -> String {
+    let standard: Option<&str> = match id {
+        0 => Some("F32"),
+        1 => Some("F16"),
+        2 => Some("Q4_0"),
+        3 => Some("Q4_1"),
+        6 => Some("Q5_0"),
+        7 => Some("Q5_1"),
+        8 => Some("Q8_0"),
+        9 => Some("Q8_1"),
+        10 => Some("Q2_K"),
+        11 => Some("Q3_K"),
+        12 => Some("Q4_K"),
+        13 => Some("Q5_K"),
+        14 => Some("Q6_K"),
+        15 => Some("Q8_K"),
+        16 => Some("IQ2_XXS"),
+        17 => Some("IQ2_XS"),
+        18 => Some("IQ3_XXS"),
+        19 => Some("IQ1_S"),
+        20 => Some("IQ4_NL"),
+        21 => Some("IQ3_S"),
+        22 => Some("IQ2_S"),
+        23 => Some("IQ4_XS"),
+        24 => Some("I8"),
+        25 => Some("I16"),
+        26 => Some("I32"),
+        27 => Some("I64"),
+        28 => Some("F64"),
+        29 => Some("IQ1_M"),
+        30 => Some("BF16"),
+        34 => Some("TQ1_0"),
+        35 => Some("TQ2_0"),
+        39 => Some("MXFP4"),
+        40 => Some("NVFP4"),
+        41 => Some("Q1_0"),
+        42 => Some("Q2_0"),
+        43 => Some("F8_E4M3"),
+        _ => None,
+    };
+    match standard {
+        Some(name) => name.to_string(),
+        None => custom_type_name(id).unwrap_or("unknown").to_string(),
+    }
+}
+
+/// Whether this engine's vendored ggml build can interpret weight data of the
+/// given type id (the loader refuses models containing unsupported ids).
+pub fn type_supported(id: u32) -> bool {
+    crate::ggml_ffi::GgmlType::from(id) != crate::ggml_ffi::GgmlType::Unknown
+}
+
+fn format_value(v: &GgufValue) -> String {
+    match v {
+        GgufValue::U8(x) => x.to_string(),
+        GgufValue::I8(x) => x.to_string(),
+        GgufValue::U16(x) => x.to_string(),
+        GgufValue::I16(x) => x.to_string(),
+        GgufValue::U32(x) => x.to_string(),
+        GgufValue::I32(x) => x.to_string(),
+        GgufValue::F32(x) => x.to_string(),
+        GgufValue::U64(x) => x.to_string(),
+        GgufValue::I64(x) => x.to_string(),
+        GgufValue::F64(x) => x.to_string(),
+        GgufValue::Bool(x) => x.to_string(),
+        GgufValue::String(s) => {
+            let chars: Vec<char> = s.chars().collect();
+            if chars.len() > 120 {
+                let head: String = chars[..120].iter().collect();
+                format!("{head}\u{2026} ({} bytes)", s.len())
+            } else {
+                s.clone()
+            }
+        }
+        GgufValue::Array(items) => {
+            if items.len() <= 8 {
+                let inner = items.iter().map(format_value).collect::<Vec<_>>().join(", ");
+                format!("[{inner}]")
+            } else {
+                format!("<array; {} elements>", items.len())
+            }
+        }
+    }
 }
 
 // ── Low-level readers ─────────────────────────────────────────────────────────
@@ -510,5 +727,94 @@ mod hardening_tests {
         for cut in [0usize, 4, 9, 15, full.len() - 1] {
             assert!(GgufHeader::parse(&mut Cursor::new(full[..cut].to_vec())).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn header() -> GgufHeader {
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "general.architecture".to_string(),
+            GgufValue::String("gemma4".to_string()),
+        );
+        metadata.insert("gemma4.block_count".to_string(), GgufValue::U32(30));
+        metadata.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            GgufValue::Array(vec![GgufValue::String("<pad>".to_string()); 9]),
+        );
+        metadata.insert(
+            "tokenizer.chat_template".to_string(),
+            GgufValue::String("x".repeat(200)),
+        );
+        GgufHeader {
+            version: 3,
+            n_tensors: 3,
+            metadata,
+            tensors: vec![
+                TensorInfo {
+                    name: "token_embd.weight".into(),
+                    dims: vec![262144, 2304],
+                    ggml_type: 12,
+                    offset: 0,
+                },
+                TensorInfo {
+                    name: "blk.0.attn_q.weight".into(),
+                    dims: vec![2048, 2304],
+                    ggml_type: 142,
+                    offset: 0,
+                },
+                TensorInfo {
+                    name: "blk.0.ssm_in.weight".into(),
+                    dims: vec![2048, 2304],
+                    ggml_type: 8,
+                    offset: 0,
+                },
+            ],
+            data_offset: 1024,
+        }
+    }
+
+    #[test]
+    fn report_lists_metadata_tensors_and_types() {
+        let report = header().build_report();
+        assert!(report.contains("gemma4"));
+        assert!(report.contains("<array; 9 elements>"));
+        assert!(report.contains("(200 bytes)"));
+        assert!(report.contains("token_embd.weight"));
+        assert!(report.contains("Q4_K (12)"));
+        assert!(report.contains("PQ2_0 (PrismML ternary) (142)"));
+        assert!(report.contains("[unsupported by this engine build]"));
+    }
+
+    #[test]
+    fn report_flags_ssm_and_unknown_arch() {
+        let report = header().build_report();
+        assert!(report.contains("Hybrid SSM"));
+        assert!(report.contains("no dedicated compute graph"));
+        assert!(report.contains("not implemented by this engine build"));
+    }
+
+    #[test]
+    fn type_names_cover_vendored_and_upstream_ids() {
+        assert_eq!(type_name(0), "F32");
+        assert_eq!(type_name(12), "Q4_K");
+        assert_eq!(type_name(30), "BF16");
+        assert_eq!(type_name(35), "TQ2_0");
+        assert_eq!(type_name(39), "MXFP4");
+        assert_eq!(type_name(142), "PQ2_0 (PrismML ternary)");
+        assert_eq!(type_name(999), "unknown");
+    }
+
+    #[test]
+    fn type_supported_matches_loader_guard() {
+        assert!(type_supported(0));
+        assert!(type_supported(12));
+        assert!(!type_supported(23));
+        assert!(!type_supported(142));
+        assert!(!type_supported(999));
     }
 }
