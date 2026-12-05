@@ -5,10 +5,12 @@
 //!   GET  /v1/models             — loaded model descriptor
 //!   POST /v1/chat/completions   — chat completion (JSON or SSE stream)
 //!
-//! The API is stateless: every request carries the full message list and the
-//! engine prefills it as a single turn. This keeps `Engine` single-owner (it
-//! is not Sync) without a session store; clients that want multi-turn reuse
-//! the same message list they already maintain for any OpenAI-style API.
+//! The API is stateless in the OpenAI sense: every request carries the full
+//! message list. But the engine is not — the prefix KV cache matches the
+//! resent conversation against the cached one and prefills only the new tail,
+//! so repeated multi-turn requests pay prefill for their delta, not the whole
+//! history. This keeps `Engine` single-owner (it is not Sync) without a
+//! session store.
 //!
 //! Bound to 127.0.0.1 only — this is a local inference endpoint, not a
 //! network service. Requests are handled sequentially, matching the engine's
@@ -23,7 +25,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::engine::{Engine, StopReason};
+use crate::engine::{ConversationMessage, Engine, StopReason};
 
 #[derive(Debug, Deserialize)]
 struct ChatMessage {
@@ -156,37 +158,16 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Flatten the OpenAI message list into a single prompt string for the
-/// engine's stateless single-turn path. Prior turns are rendered as a
-/// transcript; the final user message is passed through verbatim.
-fn flatten_messages(messages: &[ChatMessage]) -> Result<String, String> {
-    if messages.is_empty() {
-        return Err("messages must not be empty".to_string());
-    }
-    let last = messages.last().unwrap();
-    if last.role != "user" {
-        return Err("last message must have role 'user'".to_string());
-    }
-
-    let prior = &messages[..messages.len() - 1];
-    let prior_has_content = prior.iter().any(|m| !m.content.trim().is_empty());
-    let mut prompt = String::new();
-    if prior_has_content {
-        prompt.push_str("Previous conversation:\n");
-        for m in prior {
-            let label = match m.role.as_str() {
-                "system" => "System",
-                "assistant" => "Assistant",
-                _ => "User",
-            };
-            if !m.content.trim().is_empty() {
-                prompt.push_str(&format!("{label}: {}\n", m.content.trim()));
-            }
-        }
-        prompt.push('\n');
-    }
-    prompt.push_str(last.content.trim());
-    Ok(prompt)
+/// Map the wire message list to engine conversation messages. Shape
+/// validation (roles, ordering, non-empty) happens in encode_conversation.
+fn to_conversation(messages: &[ChatMessage]) -> Vec<ConversationMessage> {
+    messages
+        .iter()
+        .map(|m| ConversationMessage {
+            role: m.role.clone(),
+            content: m.content.clone(),
+        })
+        .collect()
 }
 
 fn json_header() -> Header {
@@ -286,19 +267,13 @@ fn handle_chat_completions(
         }
     };
 
-    let prompt = match flatten_messages(&req.messages) {
-        Ok(p) => p,
-        Err(e) => {
-            error_response(request, 400, &e);
-            return;
-        }
-    };
+    let messages = to_conversation(&req.messages);
 
     apply_sampling_overrides(engine, &req);
     let max_tokens = req.max_tokens.unwrap_or(512);
 
     if !req.stream {
-        match engine.generate_rich(&prompt, max_tokens) {
+        match engine.generate_conversation(&messages, max_tokens) {
             Ok(out) => {
                 stats.record(&out);
                 let response = ChatCompletionResponse {
@@ -370,7 +345,7 @@ fn handle_chat_completions(
     };
 
     let mut first = true;
-    let result = engine.generate_streaming(&prompt, max_tokens, |piece| {
+    let result = engine.generate_conversation_streaming(&messages, max_tokens, |piece| {
         let role = if first {
             first = false;
             Some("assistant")
@@ -493,32 +468,36 @@ mod tests {
     }
 
     #[test]
-    fn flatten_single_user_message() {
-        let msgs = vec![msg("user", "Hello there")];
-        let p = flatten_messages(&msgs).unwrap();
-        assert_eq!(p, "Hello there");
-    }
-
-    #[test]
-    fn flatten_with_history_and_system() {
+    fn to_conversation_preserves_roles_and_order() {
         let msgs = vec![
             msg("system", "Be terse."),
             msg("user", "Hi"),
             msg("assistant", "Hello!"),
             msg("user", "What is 2+2?"),
         ];
-        let p = flatten_messages(&msgs).unwrap();
-        assert!(p.contains("Previous conversation:"));
-        assert!(p.contains("System: Be terse."));
-        assert!(p.contains("Assistant: Hello!"));
-        assert!(p.ends_with("What is 2+2?"));
+        let conv = to_conversation(&msgs);
+        assert_eq!(conv.len(), 4);
+        assert_eq!(conv[0].role, "system");
+        assert_eq!(conv[2].content, "Hello!");
+        assert_eq!(conv[3].content, "What is 2+2?");
     }
 
     #[test]
-    fn flatten_rejects_empty_and_non_user_final() {
-        assert!(flatten_messages(&[]).is_err());
-        let msgs = vec![msg("assistant", "hi")];
-        assert!(flatten_messages(&msgs).is_err());
+    fn to_conversation_empty_maps_to_encode_error() {
+        let conv = to_conversation(&[]);
+        let tok = crate::tokenizer::Tokenizer::from_gguf_parts(&["<unk>".to_string()], &[0.0], &[2], &[])
+            .unwrap();
+        assert!(crate::engine::encode_conversation(&conv, "", &tok).is_err());
+    }
+
+    #[test]
+    fn to_conversation_bad_roles_surface_as_encode_errors() {
+        let tok = crate::tokenizer::Tokenizer::from_gguf_parts(&["<unk>".to_string()], &[0.0], &[2], &[])
+            .unwrap();
+        let conv = to_conversation(&[msg("assistant", "hi")]);
+        assert!(crate::engine::encode_conversation(&conv, "", &tok).is_err());
+        let conv = to_conversation(&[msg("tool", "x")]);
+        assert!(crate::engine::encode_conversation(&conv, "", &tok).is_err());
     }
 
     #[test]

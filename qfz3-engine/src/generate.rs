@@ -140,7 +140,7 @@ fn run_generation(
     tok: &Tokenizer,
     cfg: &GenerateConfig,
 ) -> Result<GenerateStats, GenerateError> {
-    let (stats, _text) = run_generation_inner(turn_ids, fwd, model, tok, cfg, false, None)?;
+    let (stats, _text, _ids) = run_generation_inner(turn_ids, fwd, model, tok, cfg, false, None)?;
     Ok(stats)
 }
 
@@ -153,7 +153,7 @@ pub fn run_generation_captured(
     model: &MappedModel,
     tok: &Tokenizer,
     cfg: &GenerateConfig,
-) -> Result<(GenerateStats, String), GenerateError> {
+) -> Result<(GenerateStats, String, Vec<u32>), GenerateError> {
     run_generation_inner(turn_ids, fwd, model, tok, cfg, true, None)
 }
 
@@ -166,8 +166,10 @@ pub fn run_generation_captured_streaming(
     tok: &Tokenizer,
     cfg: &GenerateConfig,
     on_token: &mut dyn FnMut(&str),
-) -> Result<(GenerateStats, String), GenerateError> {
-    run_generation_inner(turn_ids, fwd, model, tok, cfg, true, Some(on_token))
+) -> Result<(GenerateStats, String, Vec<u32>), GenerateError> {
+    let (stats, text, ids) =
+        run_generation_inner(turn_ids, fwd, model, tok, cfg, true, Some(on_token))?;
+    Ok((stats, text, ids))
 }
 
 fn run_generation_inner(
@@ -178,7 +180,7 @@ fn run_generation_inner(
     cfg: &GenerateConfig,
     quiet: bool,
     mut on_token: Option<&mut dyn FnMut(&str)>,
-) -> Result<(GenerateStats, String), GenerateError> {
+) -> Result<(GenerateStats, String, Vec<u32>), GenerateError> {
     if turn_ids.is_empty() {
         return Err(GenerateError::EmptyPrompt);
     }
@@ -222,6 +224,7 @@ fn run_generation_inner(
 
     let gen_t0 = Instant::now();
     let mut generated = 0usize;
+    let mut generated_ids: Vec<u32> = Vec::new();
     let stdout = io::stdout();
     let mut text = String::new();
     if !quiet {
@@ -252,6 +255,7 @@ fn run_generation_inner(
             }
         }
 
+        generated_ids.push(next_token);
         recent_tokens.push(next_token);
         if recent_tokens.len() > 64 {
             recent_tokens.remove(0);
@@ -274,7 +278,7 @@ fn run_generation_inner(
     if cfg.print_timing && !quiet {
         eprintln!("{stats}");
     }
-    Ok((stats, text))
+    Ok((stats, text, generated_ids))
 }
 
 // ── Single-shot generation ──────────────────────────────────────────────────
@@ -374,9 +378,20 @@ const SYSTEM_PROMPT: &str = "You are a helpful AI assistant.";
 /// Build the token sequence for the FIRST turn of a conversation:
 /// system + user, plus the assistant-open framing, in the model's own format.
 pub fn build_chat_tokens(user_message: &str, tok: &Tokenizer) -> Vec<u32> {
+    build_chat_tokens_with_system(user_message, SYSTEM_PROMPT, tok)
+}
+
+/// Like `build_chat_tokens`, but with a caller-supplied system prompt. The
+/// framing must be deterministic for a given (system, user) pair — prefix
+/// KV-cache reuse depends on it.
+pub fn build_chat_tokens_with_system(
+    user_message: &str,
+    system_prompt: &str,
+    tok: &Tokenizer,
+) -> Vec<u32> {
     match detect_chat_format(tok) {
-        ChatFormat::ChatML => build_chatml_first(user_message, tok),
-        ChatFormat::Llama3 => build_llama3_first(user_message, tok),
+        ChatFormat::ChatML => build_chatml_first(user_message, system_prompt, tok),
+        ChatFormat::Llama3 => build_llama3_first(user_message, system_prompt, tok),
     }
 }
 
@@ -401,7 +416,7 @@ pub fn build_followup_chat_tokens(user_message: &str, tok: &Tokenizer) -> Vec<u3
 // ── ChatML (qwen2, and most non-llama instruct models) ──────────────────────
 // <|im_start|>role\n{content}<|im_end|>\n ... <|im_start|>assistant\n
 
-fn build_chatml_first(user_message: &str, tok: &Tokenizer) -> Vec<u32> {
+fn build_chatml_first(user_message: &str, system_prompt: &str, tok: &Tokenizer) -> Vec<u32> {
     let im_start = tok
         .special_id("<|im_start|>")
         .expect("ChatML: <|im_start|> missing");
@@ -412,7 +427,7 @@ fn build_chatml_first(user_message: &str, tok: &Tokenizer) -> Vec<u32> {
 
     // System
     ids.push(im_start);
-    ids.extend_from_slice(&tok.encode_no_bos(&format!("system\n{SYSTEM_PROMPT}")));
+    ids.extend_from_slice(&tok.encode_no_bos(&format!("system\n{system_prompt}")));
     ids.push(im_end);
     ids.extend_from_slice(&tok.encode_no_bos("\n"));
 
@@ -457,7 +472,7 @@ fn build_chatml_followup(user_message: &str, tok: &Tokenizer) -> Vec<u32> {
 // ── Llama 3 (header format) ─────────────────────────────────────────────────
 // <|begin_of_text|><|start_header_id|>role<|end_header_id|>\n\n{content}<|eot_id|>
 
-fn build_llama3_first(user_message: &str, tok: &Tokenizer) -> Vec<u32> {
+fn build_llama3_first(user_message: &str, system_prompt: &str, tok: &Tokenizer) -> Vec<u32> {
     let bos = tok.special_id("<|begin_of_text|>").unwrap_or(128_000);
     let sh = tok.special_id("<|start_header_id|>").unwrap_or(128_006);
     let eh = tok.special_id("<|end_header_id|>").unwrap_or(128_007);
@@ -470,7 +485,7 @@ fn build_llama3_first(user_message: &str, tok: &Tokenizer) -> Vec<u32> {
     ids.push(sh);
     ids.extend_from_slice(&tok.encode_no_bos("system"));
     ids.push(eh);
-    ids.extend_from_slice(&tok.encode_no_bos(&format!("\n\n{SYSTEM_PROMPT}")));
+    ids.extend_from_slice(&tok.encode_no_bos(&format!("\n\n{system_prompt}")));
     ids.push(eot);
 
     // User

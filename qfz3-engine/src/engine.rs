@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 use crate::generate::{
-    build_chat_tokens, build_followup_chat_tokens, run_generation_captured,
+    build_chat_tokens_with_system, build_followup_chat_tokens, run_generation_captured,
     run_generation_captured_streaming, GenerateConfig,
 };
 use crate::gguf::{GgufHeader, GgufValue};
@@ -39,6 +39,23 @@ pub struct GenOutput {
     pub stop_reason: StopReason,
 }
 
+/// One chat turn as cached: the user message and the exact token ids the
+/// model generated for it. Replaying framing(user) ++ reply_ids for every
+/// turn reproduces the KV-cache content byte-for-byte — the invariant that
+/// makes prefix reuse and eviction-by-reconstruction exact.
+#[derive(Debug, Clone)]
+struct TurnRecord {
+    user: String,
+    reply_ids: Vec<u32>,
+}
+
+/// A message in an externally-owned conversation (server mode).
+#[derive(Debug, Clone)]
+pub struct ConversationMessage {
+    pub role: String,
+    pub content: String,
+}
+
 pub struct Engine {
     fwd: ForwardPass,
     tokenizer: Tokenizer,
@@ -50,13 +67,11 @@ pub struct Engine {
     pub sampling: SamplingConfig,
     /// Fixed RNG seed for reproducible sampling. None = seed from system time.
     pub seed: Option<u64>,
-    turn_count: usize,
-    /// Raw user-message text for each turn, used by sliding-window eviction
-    /// to rebuild the prompt from recent context when the KV cache would overflow.
-    turn_messages: Vec<String>,
-    /// Exact token length of each turn as it sits in the KV cache. Drives
-    /// eviction decisions; never an estimate.
-    turn_token_counts: Vec<usize>,
+    /// Chat history in cache order: one record per completed framing + reply.
+    turns: Vec<TurnRecord>,
+    /// Authoritative mirror of the token ids currently held in the KV cache
+    /// (kv.head == cache_ids.len() whenever generation is not in flight).
+    cache_ids: Vec<u32>,
 }
 
 impl Engine {
@@ -105,9 +120,8 @@ impl Engine {
             context_len,
             sampling: SamplingConfig::default(),
             seed: None,
-            turn_count: 0,
-            turn_messages: Vec::new(),
-            turn_token_counts: Vec::new(),
+            turns: Vec::new(),
+            cache_ids: Vec::new(),
         })
     }
 
@@ -132,119 +146,83 @@ impl Engine {
         self.seed = seed;
     }
 
-    /// Compute prompt token ids for this turn, evicting old turns from the
-    /// KV cache if needed to stay within context_len.  Returns the full token
-    /// sequence ready for prefill (everything the cache should contain).
-    fn prepare_turn(&mut self, prompt: &str) -> Result<Vec<u32>, String> {
-        // Build the per-turn token sequence as normal
-        let turn_ids = if self.turn_count == 0 {
-            build_chat_tokens(prompt, &self.tokenizer)
+    /// Token ids framing a new user turn: the first turn carries BOS + the
+    /// system prompt, follow-ups first close the previous reply.
+    fn turn_framing(&self, prompt: &str, is_first: bool) -> Vec<u32> {
+        if is_first {
+            build_chat_tokens_with_system(prompt, &self.system_prompt, &self.tokenizer)
         } else {
             build_followup_chat_tokens(prompt, &self.tokenizer)
-        };
+        }
+    }
 
+    /// Rebuild the exact token sequence a list of turns occupies in the KV
+    /// cache: framing(user) ++ reply_ids per turn, with kept[0] framed as a
+    /// first turn. Must stay in lockstep with what the decode loop appends —
+    /// drift never breaks correctness (the LCP recomputes what is actually
+    /// shared), it only degrades prefix reuse.
+    fn encode_turns(&self, kept: &[TurnRecord]) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for (i, turn) in kept.iter().enumerate() {
+            ids.extend_from_slice(&self.turn_framing(&turn.user, i == 0));
+            ids.extend_from_slice(&turn.reply_ids);
+        }
+        ids
+    }
+
+    /// Decide the full token sequence the KV cache should hold once the new
+    /// turn is framed: the cached conversation, or a shorter reconstructed
+    /// prefix if eviction is needed. Preferring the cached prefix is the whole
+    /// point — the LCP match in run_prefixed turns every shared token into
+    /// skipped prefill work, including after eviction (the reconstructed kept
+    /// turns are usually still a prefix of the cache).
+    fn prepare_candidate(&mut self, prompt: &str) -> Result<Vec<u32>, String> {
         // Reserve ~25% of the context window for generated output tokens.
-        let max_output = (self.context_len as f64 * 0.25) as usize;
-        let available = self.context_len.saturating_sub(max_output);
+        let available = self.context_len.saturating_sub(self.context_len / 4);
 
-        // Exact token counts of turns already in the KV cache — no estimates.
-        let used: usize = self.turn_token_counts.iter().sum();
-        let needed = turn_ids.len();
-
-        if used + needed <= available {
-            self.turn_messages.push(prompt.to_string());
-            self.turn_token_counts.push(needed);
-            self.turn_count += 1;
-            return Ok(turn_ids);
+        let new_ids = self.turn_framing(prompt, self.turns.is_empty());
+        if self.cache_ids.len() + new_ids.len() <= available {
+            let mut candidate = self.cache_ids.clone();
+            candidate.extend_from_slice(&new_ids);
+            return Ok(candidate);
         }
 
-        // Sliding window: drop oldest turns until the kept ones (exact counts)
-        // plus the new turn fit.
-        let n_turns = self.turn_token_counts.len();
-        let mut keep_from = n_turns;
-        let mut total = needed;
-        while keep_from > 0 {
-            let count = self.turn_token_counts[keep_from - 1];
-            if total + count > available {
-                break;
+        // Sliding-window eviction: drop oldest turns until the reconstructed
+        // history plus the new framing fit. When every turn is dropped, the
+        // new turn becomes the first turn of a fresh conversation and is
+        // framed accordingly.
+        let mut kept_count = self.turns.len();
+        let kept_ids = loop {
+            let kept = &self.turns[self.turns.len() - kept_count..];
+            let ids = self.encode_turns(kept);
+            let framing = self.turn_framing(prompt, kept.is_empty());
+            if ids.len() + framing.len() <= available {
+                break ids;
             }
-            total += count;
-            keep_from -= 1;
-        }
+            if kept_count == 0 {
+                // Even alone the new turn exceeds the window — proceed and let
+                // the cache-full stop in the decode loop bound it.
+                break ids;
+            }
+            kept_count -= 1;
+        };
+        let mut candidate = kept_ids;
+        candidate.extend_from_slice(&self.turn_framing(prompt, kept_count == 0));
 
-        let dropped = n_turns - keep_from;
-        let kept_messages: Vec<String> = self.turn_messages.drain(keep_from..).collect();
-        self.turn_token_counts.drain(keep_from..);
-
-        eprintln!(
-            "[Z.1] context full — dropping {} old turn(s), rebuilding with {} prior turn(s) + new prompt",
-            dropped,
-            kept_messages.len(),
-        );
-
-        // Rebuild the full token sequence from scratch using raw messages
-        self.turn_messages.clear();
-        self.turn_token_counts.clear();
-        self.turn_count = 0;
-        self.fwd.reset_kv();
-
-        let mut full_ids: Vec<u32> = Vec::new();
-
-        for msg in &kept_messages {
-            let ids = if self.turn_count == 0 {
-                build_chat_tokens(msg, &self.tokenizer)
-            } else {
-                build_followup_chat_tokens(msg, &self.tokenizer)
-            };
-            self.turn_messages.push(msg.clone());
-            self.turn_token_counts.push(ids.len());
-            self.turn_count += 1;
-            // We collect but DON'T prefill here — will prefill as one batch
-            full_ids.extend_from_slice(&ids);
-        }
-
-        // Add the new turn
-        full_ids.extend_from_slice(&turn_ids);
-        self.turn_messages.push(prompt.to_string());
-        self.turn_token_counts.push(needed);
-        self.turn_count += 1;
-
-        // Over-approximation safety: if the rebuilt sequence still doesn't fit,
-        // just reset entirely.
-        if full_ids.len() > available {
+        let dropped = self.turns.len() - kept_count;
+        if dropped > 0 {
             eprintln!(
-                "[Z.1] rebuilt sequence ({} tok) still exceeds window — full reset",
-                full_ids.len(),
+                "[Z.1] context window full — dropping {} old turn(s), keeping {}",
+                dropped, kept_count
             );
-            self.turn_messages.clear();
-            self.turn_token_counts.clear();
-            self.turn_count = 0;
-            self.fwd.reset_kv();
-            let fresh = build_chat_tokens(prompt, &self.tokenizer);
-            self.turn_messages.push(prompt.to_string());
-            self.turn_token_counts.push(fresh.len());
-            self.turn_count += 1;
-            return Ok(fresh);
         }
-
-        Ok(full_ids)
+        Ok(candidate)
     }
 
     /// Real inference with honest metadata.
     pub fn generate_rich(&mut self, prompt: &str, max_tokens: i32) -> Result<GenOutput, String> {
         let (stats, text) = self.generate_inner(prompt, max_tokens, false, None)?;
-        Ok(GenOutput {
-            text,
-            prompt_tokens: stats.prompt_tokens,
-            completion_tokens: stats.generated_tokens,
-            prompt_ms: stats.prompt_ms,
-            generate_ms: stats.generate_ms,
-            stop_reason: if stats.generated_tokens >= max_tokens.max(1) as usize {
-                StopReason::MaxTokens
-            } else {
-                StopReason::EndOfTurn
-            },
-        })
+        Ok(to_output(stats, text, max_tokens))
     }
 
     /// Same as generate_rich, but calls on_token for each decoded piece
@@ -258,18 +236,7 @@ impl Engine {
     ) -> Result<GenOutput, String> {
         let mut cb = on_token;
         let (stats, text) = self.generate_inner(prompt, max_tokens, true, Some(&mut cb))?;
-        Ok(GenOutput {
-            text,
-            prompt_tokens: stats.prompt_tokens,
-            completion_tokens: stats.generated_tokens,
-            prompt_ms: stats.prompt_ms,
-            generate_ms: stats.generate_ms,
-            stop_reason: if stats.generated_tokens >= max_tokens.max(1) as usize {
-                StopReason::MaxTokens
-            } else {
-                StopReason::EndOfTurn
-            },
-        })
+        Ok(to_output(stats, text, max_tokens))
     }
 
     fn generate_inner(
@@ -279,7 +246,56 @@ impl Engine {
         streaming: bool,
         on_token: Option<&mut dyn FnMut(&str)>,
     ) -> Result<(crate::generate::GenerateStats, String), String> {
-        let turn_ids = self.prepare_turn(prompt)?;
+        let candidate = self.prepare_candidate(prompt)?;
+        self.turns.push(TurnRecord {
+            user: prompt.to_string(),
+            reply_ids: Vec::new(),
+        });
+        match self.run_prefixed(candidate, max_tokens, streaming, on_token) {
+            Ok((stats, text, gen_ids)) => {
+                if let Some(turn) = self.turns.last_mut() {
+                    turn.reply_ids = gen_ids;
+                }
+                Ok((stats, text))
+            }
+            Err(e) => {
+                // Roll the bookkeeping back; run_prefixed already left
+                // cache_ids/kv.head consistent at the shared prefix.
+                self.turns.pop();
+                Err(e)
+            }
+        }
+    }
+
+    /// Run one generation over a candidate token sequence, reusing whatever
+    /// prefix the KV cache already holds.
+    ///
+    /// The cache is append-only with absolute positions, so any prefix of the
+    /// cached sequence stays valid: truncation is just a head move, and only
+    /// the tokens after the longest common prefix are prefilled. On success
+    /// `cache_ids` is extended to the candidate plus the generated ids, keeping
+    /// the mirror in lockstep with the cache. On error it is left truncated at
+    /// the shared prefix, which still matches the cache.
+    fn run_prefixed(
+        &mut self,
+        candidate: Vec<u32>,
+        max_tokens: i32,
+        streaming: bool,
+        on_token: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<(crate::generate::GenerateStats, String, Vec<u32>), String> {
+        if candidate.is_empty() {
+            return Err("prompt is empty".to_string());
+        }
+
+        let lcp = longest_common_prefix(&self.cache_ids, &candidate);
+        self.cache_ids.truncate(lcp);
+        self.fwd.kv.head = lcp as i64;
+
+        // Empty delta means the exact sequence is already cached; prefill needs
+        // at least one token, so re-prefill the final one (idempotent — the
+        // same token overwrites its own KV entry).
+        let start = if candidate.len() == lcp { lcp - 1 } else { lcp };
+        let delta = &candidate[start..];
 
         let cfg = GenerateConfig {
             max_new_tokens: max_tokens.max(1) as usize,
@@ -290,19 +306,26 @@ impl Engine {
             ..Default::default()
         };
 
-        if streaming {
+        let result = if streaming {
             run_generation_captured_streaming(
-                &turn_ids,
+                delta,
                 &mut self.fwd,
                 &self.model,
                 &self.tokenizer,
                 &cfg,
                 on_token.unwrap(),
             )
-            .map_err(|e| e.to_string())
         } else {
-            run_generation_captured(&turn_ids, &mut self.fwd, &self.model, &self.tokenizer, &cfg)
-                .map_err(|e| e.to_string())
+            run_generation_captured(delta, &mut self.fwd, &self.model, &self.tokenizer, &cfg)
+        };
+
+        match result {
+            Ok((stats, text, gen_ids)) => {
+                self.cache_ids.extend_from_slice(&candidate[lcp..]);
+                self.cache_ids.extend_from_slice(&gen_ids);
+                Ok((stats, text, gen_ids))
+            }
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -320,13 +343,133 @@ impl Engine {
     /// Clear conversation state (KV cache + turn history).
     pub fn reset(&mut self) {
         self.fwd.reset_kv();
-        self.turn_count = 0;
-        self.turn_messages.clear();
-        self.turn_token_counts.clear();
+        self.turns.clear();
+        self.cache_ids.clear();
     }
 
     /// Back-compat no-op: resources are freed on drop by their owners.
     pub fn close(&mut self) {}
+
+    /// Generate a reply for an externally-owned message list (server mode).
+    ///
+    /// The engine's internal chat history is NOT touched — the caller owns the
+    /// message list and resends it in full on every request. The prefix KV
+    /// cache makes that cheap: whatever prefix the resent conversation shares
+    /// with the cached one is reused and only the new tail is prefilled. An
+    /// echoed assistant message is re-encoded with the tokenizer and may
+    /// differ slightly from the ids originally generated; the LCP absorbs the
+    /// tail mismatch. Keep one mode per Engine: mixing this with generate_rich
+    /// / generate_streaming thrashes the shared cache (results stay correct,
+    /// prefill work does not).
+    pub fn generate_conversation(
+        &mut self,
+        messages: &[ConversationMessage],
+        max_tokens: i32,
+    ) -> Result<GenOutput, String> {
+        self.generate_conversation_inner(messages, max_tokens, false, None)
+    }
+
+    /// Streaming variant of `generate_conversation`.
+    pub fn generate_conversation_streaming(
+        &mut self,
+        messages: &[ConversationMessage],
+        max_tokens: i32,
+        on_token: impl FnMut(&str),
+    ) -> Result<GenOutput, String> {
+        let mut cb = on_token;
+        self.generate_conversation_inner(messages, max_tokens, true, Some(&mut cb))
+    }
+
+    fn generate_conversation_inner(
+        &mut self,
+        messages: &[ConversationMessage],
+        max_tokens: i32,
+        streaming: bool,
+        on_token: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<GenOutput, String> {
+        let candidate = encode_conversation(messages, &self.system_prompt, &self.tokenizer)?;
+        let (stats, text) = self
+            .run_prefixed(candidate, max_tokens, streaming, on_token)
+            .map(|(s, t, _)| (s, t))?;
+        Ok(to_output(stats, text, max_tokens))
+    }
+}
+
+fn to_output(
+    stats: crate::generate::GenerateStats,
+    text: String,
+    max_tokens: i32,
+) -> GenOutput {
+    GenOutput {
+        text,
+        prompt_tokens: stats.prompt_tokens,
+        completion_tokens: stats.generated_tokens,
+        prompt_ms: stats.prompt_ms,
+        generate_ms: stats.generate_ms,
+        stop_reason: if stats.generated_tokens >= max_tokens.max(1) as usize {
+            StopReason::MaxTokens
+        } else {
+            StopReason::EndOfTurn
+        },
+    }
+}
+
+/// Length of the longest shared prefix of two id sequences.
+fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+/// Encode an OpenAI-style message list into the exact token sequence the KV
+/// cache should hold, mirroring the engine's own chat framing: the first user
+/// turn is framed with the system prompt, later user turns as follow-ups, and
+/// assistant messages are inserted raw (they sit unframed in the cache, as
+/// the decode loop wrote them).
+pub(crate) fn encode_conversation(
+    messages: &[ConversationMessage],
+    default_system: &str,
+    tok: &Tokenizer,
+) -> Result<Vec<u32>, String> {
+    let mut ids = Vec::new();
+    let mut system = default_system.to_string();
+    let mut first_user_seen = false;
+    for msg in messages {
+        match msg.role.as_str() {
+            "system" => {
+                if first_user_seen {
+                    return Err("system message must precede the first user message".to_string());
+                }
+                system = msg.content.clone();
+            }
+            "user" => {
+                if first_user_seen {
+                    ids.extend_from_slice(&build_followup_chat_tokens(&msg.content, tok));
+                } else {
+                    ids.extend_from_slice(&build_chat_tokens_with_system(
+                        &msg.content,
+                        &system,
+                        tok,
+                    ));
+                    first_user_seen = true;
+                }
+            }
+            "assistant" => {
+                if !first_user_seen {
+                    return Err("assistant message must follow a user message".to_string());
+                }
+                ids.extend_from_slice(&tok.encode_no_bos(&msg.content));
+            }
+            other => return Err(format!("unsupported role \"{other}\"")),
+        }
+    }
+    if !first_user_seen {
+        return Err("message list must contain at least one user message".to_string());
+    }
+    Ok(ids)
 }
 
 // ── GGUF → tokenizer plumbing ────────────────────────────────────────────────
@@ -402,5 +545,105 @@ fn extract_u32_array(
         }
         None => Ok(Vec::new()),
         _ => Err(format!("{} is not a u32 array", key).into()),
+    }
+}
+
+// ─── Tests ──────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::Tokenizer;
+
+    fn chatml_tokenizer() -> Tokenizer {
+        let tokens = vec![
+            "<unk>".to_string(),
+            "<|im_start|>".to_string(),
+            "<|im_end|>".to_string(),
+            "h".to_string(),
+            "e".to_string(),
+            "l".to_string(),
+            "o".to_string(),
+            "hello".to_string(),
+            " ".to_string(),
+        ];
+        let scores = vec![0.0; tokens.len()];
+        let types = vec![2, 3, 3, 1, 1, 1, 1, 1, 1];
+        let merges = vec!["h e".to_string(), "he l".to_string(), "hel l".to_string()];
+        Tokenizer::from_gguf_parts(&tokens, &scores, &types, &merges).unwrap()
+    }
+
+    fn cm(role: &str, content: &str) -> ConversationMessage {
+        ConversationMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+        }
+    }
+
+    #[test]
+    fn lcp_empty_and_disjoint() {
+        assert_eq!(longest_common_prefix(&[], &[1, 2, 3]), 0);
+        assert_eq!(longest_common_prefix(&[1, 2, 3], &[]), 0);
+        assert_eq!(longest_common_prefix(&[1, 2], &[3, 4]), 0);
+    }
+
+    #[test]
+    fn lcp_partial_full_and_prefix() {
+        assert_eq!(longest_common_prefix(&[1, 2, 3, 4], &[1, 2, 9]), 2);
+        assert_eq!(longest_common_prefix(&[1, 2, 3], &[1, 2, 3]), 3);
+        assert_eq!(longest_common_prefix(&[1, 2], &[1, 2, 3, 4]), 2);
+        assert_eq!(longest_common_prefix(&[1, 2, 3, 4], &[1, 2]), 2);
+    }
+
+    #[test]
+    fn encode_conversation_single_user_is_first_turn_framing() {
+        let tok = chatml_tokenizer();
+        let msgs = vec![cm("user", "hello")];
+        let ids = encode_conversation(&msgs, "sys prompt", &tok).unwrap();
+        assert_eq!(ids, build_chat_tokens_with_system("hello", "sys prompt", &tok));
+    }
+
+    #[test]
+    fn encode_conversation_system_overrides_default() {
+        let tok = chatml_tokenizer();
+        let with_client = encode_conversation(&[cm("system", "be terse"), cm("user", "hi")], "default", &tok).unwrap();
+        let expected = build_chat_tokens_with_system("hi", "be terse", &tok);
+        assert_eq!(with_client, expected);
+        assert_ne!(with_client, build_chat_tokens_with_system("hi", "default", &tok));
+    }
+
+    #[test]
+    fn encode_conversation_assistant_turns_sit_raw_between_framings() {
+        let tok = chatml_tokenizer();
+        let msgs = vec![
+            cm("system", "sys"),
+            cm("user", "hello"),
+            cm("assistant", "hello"),
+            cm("user", "more"),
+        ];
+        let ids = encode_conversation(&msgs, "", &tok).unwrap();
+        let mut expected = build_chat_tokens_with_system("hello", "sys", &tok);
+        expected.extend_from_slice(&tok.encode_no_bos("hello"));
+        expected.extend_from_slice(&build_followup_chat_tokens("more", &tok));
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn encode_conversation_rejects_bad_shapes() {
+        let tok = chatml_tokenizer();
+        assert!(encode_conversation(&[], "", &tok).is_err());
+        assert!(encode_conversation(&[cm("assistant", "hi")], "", &tok).is_err());
+        assert!(encode_conversation(&[cm("system", "s")], "", &tok).is_err());
+        assert!(encode_conversation(&[cm("user", "hi"), cm("system", "s")], "", &tok).is_err());
+        assert!(encode_conversation(&[cm("tool", "x")], "", &tok).is_err());
+    }
+
+    #[test]
+    fn encode_conversation_is_deterministic_for_identical_input() {
+        let tok = chatml_tokenizer();
+        let msgs = vec![cm("user", "hello"), cm("assistant", "hello"), cm("user", "hello")];
+        let a = encode_conversation(&msgs, "", &tok).unwrap();
+        let b = encode_conversation(&msgs, "", &tok).unwrap();
+        assert_eq!(a, b);
     }
 }

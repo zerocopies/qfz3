@@ -24,7 +24,8 @@ Most local inference tools are **wrappers around llama.cpp**. qfz3 is **not**. I
 - **Contiguous KV cache** — a single backend-allocated buffer for all layers; K/V tensors are views into fixed offsets. Zero-copy writes via `ggml_cpy`.
 - **Batched prefill, streaming decode** — all prompt tokens processed in a single graph pass with a causal mask; `Engine::generate_streaming` yields tokens as they're produced instead of returning one complete string.
 - **Arch-aware chat templating** — instruct format (ChatML vs. Llama-3 headers) is detected from what special tokens actually exist in a model's vocab, not hardcoded per-family. Same principle applies throughout: vocab size, rope dimensions, and EOS tokens are all resolved from the model's own metadata rather than assumed. This is also what let Qwen2 support land without per-family special-casing (see [Models supported](#models-supported)).
-- **Real multi-turn with sliding-window eviction** — conversation state (KV cache + turn count) persists across turns; follow-up messages append rather than reprocessing history from scratch. When a conversation grows past the context window, the oldest turns are evicted and the sequence is rebuilt from what remains, instead of hard-failing once the window fills up.
+- **Prefix KV cache** — the KV cache is append-only with absolute positions, so any prefix of the cached conversation stays valid. Each turn computes the longest common prefix between the cache and the next prompt, truncates the cache head to it, and prefills only the delta — multi-turn time-to-first-token drops from O(history) to O(new tokens). Eviction rides the same mechanism: when the window fills, the oldest turns are dropped and the kept turns are *reconstructed* from exact recorded token ids — which usually still matches a prefix of the cache, so eviction reuses cached KV instead of re-prefilling from scratch.
+- **Real multi-turn with sliding-window eviction** — conversation state (KV cache + turn records) persists across turns; follow-up messages append rather than reprocessing history from scratch. When a conversation grows past the context window, the oldest turns are evicted and the sequence is rebuilt from what remains, instead of hard-failing once the window fills up.
 - **Thread count pinned to physical cores** — the ggml CPU backend is pinned to the machine's *physical* core count (detected at runtime from the kernel's CPU topology on Linux, falling back to logical parallelism) rather than left at ggml's default, which can pick the hyperthreaded count. Override with `--threads N`. Benchmarked ~6-9% faster decode in back-to-back A/B runs; see `graph.rs` for the measurement.
 - **OpenAI-compatible local server** — `--serve` exposes `POST /v1/chat/completions` (JSON or SSE streaming), `GET /v1/models`, and `GET /health` on `127.0.0.1` only, so anything that speaks the OpenAI API can use qfz3 as a drop-in local backend.
 
@@ -114,7 +115,7 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
 
 `GET /stats` reports process-lifetime counters — uptime, requests served, tokens generated, last decode tok/s, and KV-cache occupancy — from any HTTP client.
 
-Per-request sampling overrides (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`) are honored in the request body. The API is stateless: send the full message list each time, exactly as you would with any OpenAI-style endpoint. The server binds `127.0.0.1` only — it is a local endpoint, not a network service.
+Per-request sampling overrides (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`) are honored in the request body. The API is stateless in the OpenAI sense — send the full message list each time — but the engine is not: the prefix KV cache matches the resent conversation against the cached one and prefills only the new tail, so repeated multi-turn requests pay prefill for their delta, not the whole history. The server binds `127.0.0.1` only — it is a local endpoint, not a network service.
 
 ---
 
@@ -126,7 +127,7 @@ qfz3/
 │   ├── src/
 │   │   ├── graph.rs       — compute graph (ForwardPass): prefill, decode, attention
 │   │   ├── generate.rs    — sampling loop, chat templating, multi-turn session logic
-│   │   ├── engine.rs       — public Engine API (load, generate_streaming, generate_rich, reset), sliding-window turn eviction
+│   │   ├── engine.rs       — public Engine API (load, generate_rich, generate_conversation, reset), prefix KV cache + sliding-window turn eviction
 │   │   ├── loader.rs      — GGUF loader + zero-copy mmap
 │   │   ├── tokenizer.rs   — BPE tokenizer, vocab-derived special tokens
 │   │   ├── logits.rs      — sampling (temperature, top-p, top-k, min-p, repetition penalty, seed)
@@ -147,7 +148,7 @@ qfz3 is one component of the **Zero Copies** stack. [buzz-cli](https://github.co
 
 ## Testing & CI
 
-183 tests currently pass across the workspace (unit + stress tests for the tokenizer, mapper, logits/sampling, GGUF hardening, and the HTTP server's message flattening/SSE framing). Every push and PR runs, via GitHub Actions:
+190 tests currently pass across the workspace (unit + stress tests for the tokenizer, mapper, logits/sampling, GGUF hardening, conversation encoding/prefix matching, and the HTTP server's message mapping/SSE framing). Every push and PR runs, via GitHub Actions:
 
 ```bash
 cargo build --release   # all platforms: ubuntu, macos, windows
