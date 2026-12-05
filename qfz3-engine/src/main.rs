@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process;
 
@@ -7,6 +7,7 @@ use qfz3_engine::gguf::GgufHeader;
 use qfz3_engine::server;
 
 mod banner;
+mod menu;
 
 const DEFAULT_MODEL: &str = "ai_playground/qwen2.5-coder-3b-q4_K_M.gguf";
 
@@ -141,6 +142,63 @@ EXAMPLES:
     );
 }
 
+/// Interactive launcher: a highlighted, keyboard-navigable mode picker so
+/// every feature has a visible, selectable entry point. Arrow keys move,
+/// Enter selects, q/Esc/Ctrl-C cancels.
+fn launch_menu(args: &mut Args) -> bool {
+    let choice = menu::pick(
+        "What should Z.1 do?",
+        &[
+            "Chat — interactive multi-turn session",
+            "Prompt — one-shot generation",
+            "Serve — OpenAI-compatible API on 127.0.0.1",
+            "Bench — regression check + decode speed",
+            "Dump — inspect GGUF header",
+            "Help — print all flags and options",
+        ],
+    );
+    match choice {
+        Some(0) => {
+            args.chat = true;
+            true
+        }
+        Some(1) => {
+            print!("Prompt: ");
+            let _ = io::stdout().flush();
+            let mut line = String::new();
+            if io::stdin().lock().read_line(&mut line).unwrap_or(0) == 0 {
+                return false;
+            }
+            let p = line.trim().to_string();
+            if p.is_empty() {
+                return false;
+            }
+            args.prompt = Some(p);
+            true
+        }
+        Some(2) => {
+            args.serve = true;
+            true
+        }
+        Some(3) => {
+            args.bench = true;
+            true
+        }
+        Some(4) => {
+            args.dump = true;
+            true
+        }
+        Some(5) => {
+            print_help();
+            false
+        }
+        _ => {
+            println!("Goodbye.");
+            false
+        }
+    }
+}
+
 fn apply_sampling_flags(engine: &mut Engine, args: &Args) {
     let mut sampling = engine.sampling.clone();
     if let Some(t) = args.temperature {
@@ -171,17 +229,29 @@ fn apply_sampling_flags(engine: &mut Engine, args: &Args) {
 }
 
 fn main() {
-    let args = parse_args();
+    let mut args = parse_args();
 
-    if args.help
-        || (!args.chat && !args.bench && !args.dump && !args.serve && args.prompt.is_none())
-    {
+    if args.help {
         banner::print_logo();
         print_help();
         return;
     }
 
-    if args.chat || args.serve {
+    let mut logo_shown = false;
+    if !args.chat && !args.bench && !args.dump && !args.serve && args.prompt.is_none() {
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            banner::print_logo();
+            logo_shown = true;
+            if !launch_menu(&mut args) {
+                return;
+            }
+        } else {
+            print_help();
+            return;
+        }
+    }
+
+    if (args.chat || args.serve) && !logo_shown {
         banner::print_logo();
     }
 

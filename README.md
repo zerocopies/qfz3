@@ -80,7 +80,9 @@ target/release/qfz3-engine -m /path/to/model.gguf --chat
 /quit    — exit (also /exit or Ctrl-D)
 ```
 
-Unknown `/` commands are caught with a hint instead of being sent to the model. Sampling knobs (temperature, top-p, top-k, min-p, repeat-penalty, seed, threads, context-len) are CLI flags — see the table above. Startup shows a dotted light-red→purple qfz3 logo on interactive terminals (plain text when piped or `NO_COLOR` is set).
+Unknown `/` commands are caught with a hint instead of being sent to the model. Sampling knobs (temperature, top-p, top-k, min-p, repeat-penalty, seed, threads, context-len) are CLI flags — see the table above.
+
+Run with no arguments on an interactive terminal and you get the dotted light-red→purple qfz3 logo plus a **launch menu** — arrow keys move the highlighted row, Enter selects (chat / prompt / serve / bench / dump / help), q or Esc cancels. Piped or `NO_COLOR` sessions fall back to plain `--help` text.
 
 ### CLI flags
 
