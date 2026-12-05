@@ -102,7 +102,13 @@ impl GgufHeader {
     pub fn from_file(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let mut r = BufReader::new(file);
-        Self::parse(&mut r)
+        Self::from_reader(&mut r)
+    }
+
+    /// Parse the GGUF header from any reader. Public so the fuzz target can
+    /// exercise the parser directly on untrusted bytes.
+    pub fn from_reader<R: Read + Seek>(r: &mut R) -> io::Result<Self> {
+        Self::parse(r)
     }
 
     fn parse<R: Read + Seek>(r: &mut R) -> io::Result<Self> {

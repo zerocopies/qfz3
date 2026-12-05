@@ -2,6 +2,9 @@
 members = [
     "qfz3-engine",
 ]
+exclude = [
+    "fuzz",
+]
 # buzz-core and buzz-bench were removed from this workspace on 2026-08-03:
 # they were incomplete/stray local scaffolding, not real members. The real
 # buzz-core lives in the separate buzz-cli repo and is referenced there as

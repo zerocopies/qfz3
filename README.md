@@ -112,6 +112,8 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Write a haiku about RAM"}], "stream": true}'
 ```
 
+`GET /stats` reports process-lifetime counters — uptime, requests served, tokens generated, last decode tok/s, and KV-cache occupancy — from any HTTP client.
+
 Per-request sampling overrides (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`) are honored in the request body. The API is stateless: send the full message list each time, exactly as you would with any OpenAI-style endpoint. The server binds `127.0.0.1` only — it is a local endpoint, not a network service.
 
 ---

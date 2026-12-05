@@ -17,7 +17,8 @@
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -99,6 +100,50 @@ struct Chunk {
 }
 
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Process-lifetime counters surfaced on `GET /stats`.
+struct ServerStats {
+    started: Instant,
+    requests_served: AtomicU64,
+    tokens_generated: AtomicU64,
+    /// Decode speed of the most recent completed generation, in tok/s.
+    last_tokens_per_sec: Mutex<f64>,
+}
+
+impl ServerStats {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            requests_served: AtomicU64::new(0),
+            tokens_generated: AtomicU64::new(0),
+            last_tokens_per_sec: Mutex::new(0.0),
+        }
+    }
+
+    fn record(&self, out: &crate::engine::GenOutput) {
+        self.requests_served.fetch_add(1, Ordering::Relaxed);
+        self.tokens_generated
+            .fetch_add(out.completion_tokens as u64, Ordering::Relaxed);
+        if out.generate_ms > 0.0 {
+            let tps = out.completion_tokens as f64 / (out.generate_ms / 1000.0);
+            if let Ok(mut slot) = self.last_tokens_per_sec.lock() {
+                *slot = tps;
+            }
+        }
+    }
+
+    fn snapshot(&self, kv: (usize, usize), model: &str) -> serde_json::Value {
+        serde_json::json!({
+            "uptime_seconds": self.started.elapsed().as_secs(),
+            "requests_served": self.requests_served.load(Ordering::Relaxed),
+            "tokens_generated": self.tokens_generated.load(Ordering::Relaxed),
+            "last_tokens_per_sec": *self.last_tokens_per_sec.lock().unwrap_or_else(|e| e.into_inner()),
+            "kv_cache_used": kv.0,
+            "kv_cache_capacity": kv.1,
+            "model": model,
+        })
+    }
+}
 
 fn completion_id() -> String {
     format!("chatcmpl-qfz3-{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed))
@@ -222,7 +267,12 @@ fn sse_frame(data: &str) -> String {
     format!("data: {data}\n\n")
 }
 
-fn handle_chat_completions(engine: &mut Engine, mut request: Request, model_name: &str) {
+fn handle_chat_completions(
+    engine: &mut Engine,
+    stats: &ServerStats,
+    mut request: Request,
+    model_name: &str,
+) {
     let mut body = Vec::new();
     if request.as_reader().read_to_end(&mut body).is_err() {
         error_response(request, 400, "could not read request body");
@@ -250,6 +300,7 @@ fn handle_chat_completions(engine: &mut Engine, mut request: Request, model_name
     if !req.stream {
         match engine.generate_rich(&prompt, max_tokens) {
             Ok(out) => {
+                stats.record(&out);
                 let response = ChatCompletionResponse {
                     id: completion_id(),
                     object: "chat.completion",
@@ -369,7 +420,9 @@ fn handle_chat_completions(engine: &mut Engine, mut request: Request, model_name
     send(&tx, sse_frame("[DONE]"));
     drop(tx); // EOF for the reader — response terminates
 
-    if let Err(e) = result {
+    if let Ok(out) = &result {
+        stats.record(out);
+    } else if let Err(e) = &result {
         eprintln!("[Z.1 Server] generation error (stream may be truncated): {e}");
     }
     let _ = worker.join();
@@ -380,9 +433,10 @@ pub fn serve(engine: &mut Engine, port: u16) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
     let server = Server::http(&addr).map_err(|e| format!("could not bind {addr}: {e}"))?;
     let model_name = engine.model_name().to_string();
+    let stats = ServerStats::new();
 
     eprintln!("[Z.1 Server] listening on http://{addr} (OpenAI-compatible)");
-    eprintln!("[Z.1 Server]   POST /v1/chat/completions | GET /v1/models | GET /health");
+    eprintln!("[Z.1 Server]   POST /v1/chat/completions | GET /v1/models | GET /stats | GET /health");
 
     for request in server.incoming_requests() {
         let method = request.method().clone();
@@ -392,6 +446,12 @@ pub fn serve(engine: &mut Engine, port: u16) -> Result<(), String> {
         match method {
             Method::Get if path == "/health" => {
                 let body = serde_json::json!({ "status": "ok" });
+                let _ = request.respond(
+                    Response::from_string(body.to_string()).with_header(json_header()),
+                );
+            }
+            Method::Get if path == "/stats" => {
+                let body = stats.snapshot(engine.kv_usage(), &model_name);
                 let _ = request.respond(
                     Response::from_string(body.to_string()).with_header(json_header()),
                 );
@@ -406,7 +466,7 @@ pub fn serve(engine: &mut Engine, port: u16) -> Result<(), String> {
                 );
             }
             Method::Post if path == "/v1/chat/completions" => {
-                handle_chat_completions(engine, request, &model_name);
+                handle_chat_completions(engine, &stats, request, &model_name);
             }
             Method::Get | Method::Post => {
                 error_response(request, 404, &format!("unknown path {path}"));

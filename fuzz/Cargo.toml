@@ -1,0 +1,17 @@
+[package]
+name = "qfz3-gguf-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+qfz3-engine = { path = "../qfz3-engine" }
+
+[[bin]]
+name = "gguf_parse"
+path = "fuzz_targets/gguf_parse.rs"
+test = false
+doc = false
+
+[workspace]

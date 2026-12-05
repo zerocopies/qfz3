@@ -121,6 +121,11 @@ impl Engine {
         self.model.header.model_name().unwrap_or("qfz3-local")
     }
 
+    /// KV cache occupancy: (used slots, capacity).
+    pub fn kv_usage(&self) -> (usize, usize) {
+        (self.fwd.kv.head as usize, self.fwd.kv.n_ctx as usize)
+    }
+
     /// Fix the sampling RNG seed for reproducible outputs. `None` re-seeds
     /// from system time on each generation.
     pub fn set_seed(&mut self, seed: Option<u64>) {
