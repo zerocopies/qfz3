@@ -12,7 +12,9 @@ fn main() {
 
     if !ggml_src.exists() {
         panic!(
-            "[qfz3] vendor/llama.cpp/ggml/src not found at {:?}!",
+            "[qfz3] vendor/llama.cpp/ggml/src not found at {:?}!
+             The ggml dependency is a git submodule - run:
+             git submodule update --init --recursive",
             llama_dir
         );
     }

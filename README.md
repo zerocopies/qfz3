@@ -52,8 +52,10 @@ Qwen2 support required fixing a chain of llama-only assumptions that don't hold 
 ### Build
 
 ```bash
-git clone https://github.com/zerocopies/qfz3
+git clone --recurse-submodules https://github.com/zerocopies/qfz3
 cd qfz3
+# if you cloned without --recurse-submodules:
+git submodule update --init --recursive
 cargo build --release --manifest-path qfz3-engine/Cargo.toml
 ```
 
@@ -107,7 +109,7 @@ qfz3/
 │   │   ├── ggml_ffi.rs    — raw ggml bindings
 │   │   └── main.rs        — CLI entrypoint
 │   └── Cargo.toml
-├── vendor/llama.cpp/      — vendored ggml (compute backend, not llama.cpp's model code)
+├── vendor/llama.cpp/      — git submodule: upstream ggml pinned to llama.cpp b3534 (compute backend only)
 ├── LICENSE
 └── README.md
 ```
@@ -121,10 +123,12 @@ qfz3 is one component of the **Zero Copies** stack. [buzz-cli](https://github.co
 152 tests currently pass across the workspace (unit + stress tests for the tokenizer, mapper, and logits/sampling code). Every push and PR runs, via GitHub Actions:
 
 ```bash
-cargo build --release   # all platforms: ubuntu, macos, windows
+cargo build --release   # ubuntu + macos (see note below)
 cargo test --workspace
 cargo clippy --workspace -- -D warnings
 ```
+
+> **Platform note:** the loader (`mapper.rs`) is Unix-only (mmap, `std::os::unix`), so the engine currently builds and runs on Linux and macOS only. Windows support requires a Windows memory-mapping path and is on the roadmap.
 
 Clippy and the full test suite are enforced on every push — previously CI only built the workspace, so regressions in test coverage or lint cleanliness could land silently.
 
