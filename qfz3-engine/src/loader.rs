@@ -15,8 +15,37 @@ use crate::ggml_ffi::{
     ggml_backend_tensor_alloc, ggml_context, ggml_free, ggml_init, ggml_new_tensor, ggml_nbytes,
     ggml_set_name, GgmlInitParams, GgmlType,
 };
-use crate::gguf::GgufHeader;
+use crate::gguf::{GgufHeader, custom_type_name};
 use crate::mapper::FileMapper;
+
+/// Reject models whose weights use GGML type ids the vendored ggml can't
+/// interpret. Without this, ggml_new_tensor would assert (or compute garbage
+/// sizes) on load. llama.cpp fails the same way — unknown types are a hard
+/// error, never a silent skip, because the graph almost certainly needs the
+/// tensor.
+pub(crate) fn check_tensor_types(header: &GgufHeader) -> Result<()> {
+    let unknown: Vec<String> = header
+        .tensors
+        .iter()
+        .filter(|ti| GgmlType::from(ti.ggml_type) == GgmlType::Unknown)
+        .map(|ti| match custom_type_name(ti.ggml_type) {
+            Some(name) => format!("'{}' (type {} = {})", ti.name, ti.ggml_type, name),
+            None => format!("'{}' (type {})", ti.name, ti.ggml_type),
+        })
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let shown = unknown.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    bail!(
+        "[Z.1 Loader] unsupported tensor type(s): {shown} — {}/{} tensors use quantization \
+         formats this engine's ggml build doesn't implement. For PrismML ternary models \
+         (PQ2_0/PTQ1_0) run them with llama.cpp b11556+ (the Q2_0 files) or the PrismML fork; \
+         or convert this model to a standard quant (q4_K_M, q5_K_M, q8_0, f16).",
+        unknown.len(),
+        header.tensors.len()
+    );
+}
 
 pub struct MappedModel {
     pub file_mapper: FileMapper,
@@ -33,6 +62,7 @@ impl MappedModel {
     pub fn load(path: &Path) -> Result<Self> {
         // 1. Parse header (no weights)
         let header = GgufHeader::from_file(path).context("Failed to parse GGUF header")?;
+        check_tensor_types(&header)?;
 
         log::info!(
             "[Z.1 Loader] GGUF v{}: {} tensors, data offset={}",
@@ -188,5 +218,62 @@ impl Drop for MappedModel {
             ggml_backend_buffer_free(self.weight_buf);
         }
         log::info!("[Z.1 Loader] MappedModel dropped. All weight memory released.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::TensorInfo;
+    use std::collections::HashMap;
+
+    fn header_with(types: Vec<(&str, u32)>) -> GgufHeader {
+        GgufHeader {
+            version: 3,
+            n_tensors: types.len() as u64,
+            metadata: HashMap::new(),
+            tensors: types
+                .into_iter()
+                .map(|(name, t)| TensorInfo {
+                    name: name.into(),
+                    dims: vec![4, 4],
+                    ggml_type: t,
+                    offset: 0,
+                })
+                .collect(),
+            data_offset: 0,
+        }
+    }
+
+    #[test]
+    fn accepts_standard_quant_types() {
+        let h = header_with(vec![
+            ("token_embd.weight", 8),
+            ("blk.0.attn_q.weight", 12),
+            ("output.weight", 0),
+        ]);
+        assert!(check_tensor_types(&h).is_ok());
+    }
+
+    #[test]
+    fn rejects_prism_ternary_types_with_actionable_error() {
+        let h = header_with(vec![
+            ("token_embd.weight", 8),
+            ("blk.0.attn_q.weight", 142),
+            ("blk.0.ffn_up.weight", 143),
+        ]);
+        let err = format!("{}", check_tensor_types(&h).unwrap_err());
+        assert!(err.contains("142"), "{err}");
+        assert!(err.contains("PQ2_0"), "{err}");
+        assert!(err.contains("PTQ1_0"), "{err}");
+        assert!(err.contains("llama.cpp"), "{err}");
+        assert!(err.contains("2/3 tensors"), "{err}");
+    }
+
+    #[test]
+    fn rejects_unmapped_unknown_type_ids() {
+        let h = header_with(vec![("blk.0.attn_q.weight", 999)]);
+        let err = format!("{}", check_tensor_types(&h).unwrap_err());
+        assert!(err.contains("(type 999)"), "{err}");
     }
 }

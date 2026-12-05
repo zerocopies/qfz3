@@ -665,10 +665,13 @@ const T_NEWLINES_LLAMA: u32 = 271; // "\n\n" in llama-3 vocab
 enum ChatFormat {
     ChatML,
     Llama3,
+    Gemma,
 }
 
 fn detect_chat_format(tok: &Tokenizer) -> ChatFormat {
-    if tok.special_id("<|im_start|>").is_some() {
+    if tok.special_id("<start_of_turn>").is_some() {
+        ChatFormat::Gemma
+    } else if tok.special_id("<|im_start|>").is_some() {
         ChatFormat::ChatML
     } else {
         ChatFormat::Llama3
@@ -694,6 +697,7 @@ pub fn build_chat_tokens_with_system(
     match detect_chat_format(tok) {
         ChatFormat::ChatML => build_chatml_first(user_message, system_prompt, tok),
         ChatFormat::Llama3 => build_llama3_first(user_message, system_prompt, tok),
+        ChatFormat::Gemma => build_gemma_first(user_message, system_prompt, tok),
     }
 }
 
@@ -703,6 +707,7 @@ pub fn build_followup_chat_tokens(user_message: &str, tok: &Tokenizer) -> Vec<u3
     let ids = match detect_chat_format(tok) {
         ChatFormat::ChatML => build_chatml_followup(user_message, tok),
         ChatFormat::Llama3 => build_llama3_followup(user_message, tok),
+        ChatFormat::Gemma => build_gemma_followup(user_message, tok),
     };
     if std::env::var("Z1_TOK_TRACE").ok().as_deref() == Some("1") {
         eprintln!("[Z.1 TOKTRACE] followup ids ({}): {:?}", ids.len(), ids);
@@ -833,6 +838,62 @@ fn build_llama3_followup(user_message: &str, tok: &Tokenizer) -> Vec<u32> {
 pub fn llama3_chat_template(user_message: &str) -> String {
     // Kept for compatibility but build_chat_tokens is preferred
     user_message.to_string()
+}
+
+// ─── Gemma (turn format) ─────────────────────────────────────────────────
+// <bos><start_of_turn>user\n{content}<end_of_turn>\n<start_of_turn>model\n
+// Gemma has no system role — a system prompt is folded into the first user
+// turn, matching llama.cpp's gemma chat template.
+
+fn build_gemma_first(user_message: &str, system_prompt: &str, tok: &Tokenizer) -> Vec<u32> {
+    let bos = tok.special_id("<bos>").unwrap_or(2);
+    let sot = tok
+        .special_id("<start_of_turn>")
+        .expect("Gemma: <start_of_turn> missing");
+    let eot = tok
+        .special_id("<end_of_turn>")
+        .expect("Gemma: <end_of_turn> missing");
+    let mut ids: Vec<u32> = Vec::new();
+
+    ids.push(bos);
+    ids.push(sot);
+    ids.extend_from_slice(&tok.encode_no_bos("user\n"));
+    if !system_prompt.trim().is_empty() {
+        ids.extend_from_slice(&tok.encode_no_bos(&format!("{system_prompt}\n\n")));
+    }
+    ids.extend_from_slice(&tok.encode_no_bos(user_message));
+    ids.push(eot);
+    ids.extend_from_slice(&tok.encode_no_bos("\n"));
+
+    ids.push(sot);
+    ids.extend_from_slice(&tok.encode_no_bos("model\n"));
+
+    ids
+}
+
+fn build_gemma_followup(user_message: &str, tok: &Tokenizer) -> Vec<u32> {
+    let sot = tok
+        .special_id("<start_of_turn>")
+        .expect("Gemma: <start_of_turn> missing");
+    let eot = tok
+        .special_id("<end_of_turn>")
+        .expect("Gemma: <end_of_turn> missing");
+    let mut ids: Vec<u32> = Vec::new();
+
+    // Close the model's previous reply, in case its <end_of_turn> was consumed
+    // as the stop token and never written to the KV cache.
+    ids.push(eot);
+    ids.extend_from_slice(&tok.encode_no_bos("\n"));
+
+    ids.push(sot);
+    ids.extend_from_slice(&tok.encode_no_bos(&format!("user\n{user_message}")));
+    ids.push(eot);
+    ids.extend_from_slice(&tok.encode_no_bos("\n"));
+
+    ids.push(sot);
+    ids.extend_from_slice(&tok.encode_no_bos("model\n"));
+
+    ids
 }
 
 // ── Session (multi-turn) ──────────────────────────────────────────────────────

@@ -170,13 +170,15 @@ impl Tokenizer {
         }
 
         // Derive stop ids from well-known terminator strings present in vocab.
-        const STOP_STRS: [&str; 6] = [
+        const STOP_STRS: [&str; 8] = [
             "<|end_of_text|>",
             "<|eot_id|>",
             "<|endoftext|>",
             "<|im_end|>",
             "</s>",
             "<|end|>",
+            "<end_of_turn>",
+            "<eos>",
         ];
         let mut stop_ids: Vec<u32> = STOP_STRS
             .iter()

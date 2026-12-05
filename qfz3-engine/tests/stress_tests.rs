@@ -1928,6 +1928,73 @@ mod generate_stress {
         assert!(ids.contains(&128_006));
         assert!(ids.contains(&128_007));
     }
+
+    /// Gemma-style vocab: gemma turn tokens instead of llama/qwen specials.
+    fn gemma_tokenizer() -> Tokenizer {
+        let tokens = vec![
+            "<pad>".to_string(),
+            "<eos>".into(),
+            "<bos>".into(),
+            "<unk>".into(),
+            "<start_of_turn>".into(),
+            "<end_of_turn>".into(),
+            "u".into(),
+            "s".into(),
+            "e".into(),
+            "r".into(),
+            "user".into(),
+            "m".into(),
+            "o".into(),
+            "d".into(),
+            "l".into(),
+            "model".into(),
+        ];
+        let scores = vec![0.0; tokens.len()];
+        let mut types = vec![2u32; 6];
+        types.resize(tokens.len(), 1);
+        let merges = vec!["u s".into(), "mo d".into(), "mod e".into(), "mode l".into()];
+        Tokenizer::from_gguf_parts(&tokens, &scores, &types, &merges).unwrap()
+    }
+
+    #[test]
+    fn stress_gemma_chat_tokens_structure() {
+        let tok = gemma_tokenizer();
+        let ids = build_chat_tokens("hi", &tok);
+        assert_eq!(ids[0], 2); // <bos>
+        assert_eq!(ids.iter().filter(|&&i| i == 4).count(), 2); // <start_of_turn> x2
+        assert!(ids.contains(&5)); // <end_of_turn>
+        assert!(!ids.contains(&128_006)); // no llama headers
+        assert!(!ids.contains(&128_000)); // no llama BOS
+    }
+
+    #[test]
+    fn stress_gemma_followup_closes_previous_reply() {
+        let tok = gemma_tokenizer();
+        let ids = build_followup_chat_tokens("hi", &tok);
+        // Opens by closing the model's previous reply (stop token is consumed,
+        // never written to the KV cache).
+        assert_eq!(ids[0], 5);
+        assert!(!ids.contains(&2)); // no BOS on follow-ups
+        assert_eq!(ids.iter().filter(|&&i| i == 4).count(), 2);
+        assert!(ids.contains(&5));
+    }
+
+    #[test]
+    fn stress_gemma_end_of_turn_is_stop_token() {
+        let tok = gemma_tokenizer();
+        assert!(tok.is_eos(5)); // <end_of_turn>
+        assert!(tok.is_eos(1)); // <eos>
+    }
+
+    #[test]
+    fn stress_chat_format_detection_prefers_gemma_over_llama_fallback() {
+        // A vocab with gemma turn tokens must NOT get llama3 framing even
+        // though it lacks <|im_start|>.
+        let tok = gemma_tokenizer();
+        let ids = build_chat_tokens("hi", &tok);
+        assert!(ids.contains(&4)); // gemma <start_of_turn>
+        assert!(!ids.contains(&128_006)); // llama3 <|start_header_id|>
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

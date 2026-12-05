@@ -39,6 +39,10 @@ Most local inference tools are **wrappers around llama.cpp**. qfz3 is **not**. I
 |-------|--------|
 | **Llama 3.1 / 3.2 (Q4_K_M)** | ✅ Working — single-shot and multi-turn |
 | **Qwen2.5-Coder (1.5B / 3B)** | ✅ Working — single-shot and multi-turn |
+| Qwen2.5 (other sizes / instruct) | ✅ Same arch family as the tested Coder builds |
+| Qwen3 | 🚧 Loads, not correct yet — needs `attention.key_length` (head dim ≠ embd/heads) and q/k-norm support |
+| Gemma 2 / 3 | 🚧 Chat template (`<start_of_turn>`) + stop tokens done; compute-graph arch work pending (+1-scaled norms, post-norms, embed scaling, softcapping, sliding window) — not usable for generation yet |
+| PrismML Ternary-Bonsai (PQ2_0 / PTQ1_0) | ❌ GGML types 142/143 are outside this engine's ggml — run with llama.cpp b11556+ (the Q2_0 files) or the PrismML fork; qfz3 reports this clearly at load |
 | Phi-3-mini | 🔧 Not yet supported (fused QKV split needed) |
 
 Qwen2 support required fixing a chain of llama-only assumptions that don't hold across architectures: vocab size, rope dimension count and mode (NEOX vs. normal), QKV attention biases, and the prefill causal mask. All of these now resolve from GGUF metadata / vocab contents rather than being hardcoded, so adding the next architecture should be materially easier than this one was.
@@ -108,6 +112,13 @@ Run with no arguments on an interactive terminal and you get the dotted light-re
     --json               Constrain output to valid JSON
     --threads <N>        CPU threads [default: physical core count]
     --context-len <N>    KV cache context length [default: 4096]
+    --dump               Print a model compatibility report and exit
+```
+
+Before loading a downloaded GGUF, `--dump` prints the full header, every metadata key, the complete tensor list with quant types (flagging any type id this engine build can't execute), and notes for hybrid-SSM, MTP, and multimodal files:
+
+```bash
+target/release/qfz3-engine --dump -m /path/to/model.gguf
 ```
 
 ### OpenAI-compatible server
