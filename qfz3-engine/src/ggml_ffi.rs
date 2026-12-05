@@ -240,6 +240,16 @@ extern "C" {
         nb1: usize,
         offset: usize,
     ) -> *mut ggml_tensor;
+    pub fn ggml_view_3d(
+        ctx: *mut ggml_context,
+        a: *mut ggml_tensor,
+        ne0: i64,
+        ne1: i64,
+        ne2: i64,
+        nb1: usize,
+        nb2: usize,
+        offset: usize,
+    ) -> *mut ggml_tensor;
 
     // Graph
     pub fn ggml_new_graph_custom(

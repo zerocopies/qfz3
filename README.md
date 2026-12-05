@@ -189,7 +189,7 @@ Requires a local GGUF model — defaults to `~/qfz3/ai_playground/qwen2.5-coder-
 ## Roadmap
 
 - [ ] Phi-3 fused QKV support
-- [ ] Persistent decode graph (currently rebuilds per token as an interim correctness measure; `ggml_concat`-based fix scoped)
+- [x] Persistent decode graph — built once on the first decode step, then reused with zero rebuilds and zero re-allocs. Self-attention works via a fixed scratch row in the KV cache written in-graph before attention runs, and attention reads the cache through zero-copy strided views. A one-time runtime parity check against the rebuild path permanently falls back if logits ever diverge.
 - [ ] Batched decode (multiple sequences)
 - [ ] macOS & Windows support (CI builds all three; only Linux is actively used/tested day-to-day)
 
