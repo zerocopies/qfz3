@@ -250,6 +250,7 @@ extern "C" {
         nb2: usize,
         offset: usize,
     ) -> *mut ggml_tensor;
+    pub fn ggml_transpose(ctx: *mut ggml_context, a: *mut ggml_tensor) -> *mut ggml_tensor;
 
     // Graph
     pub fn ggml_new_graph_custom(

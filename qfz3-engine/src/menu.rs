@@ -182,9 +182,9 @@ mod tests {
 
     #[test]
     fn enter_selects_and_quitters_quit() {
-        assert_eq!(parse_key(&[b'\r']), Key::Enter);
-        assert_eq!(parse_key(&[b'\n']), Key::Enter);
-        assert_eq!(parse_key(&[b'q']), Key::Quit);
+        assert_eq!(parse_key(b"\r"), Key::Enter);
+        assert_eq!(parse_key(b"\n"), Key::Enter);
+        assert_eq!(parse_key(b"q"), Key::Quit);
         assert_eq!(parse_key(&[0x03]), Key::Quit);
         assert_eq!(parse_key(&[0x04]), Key::Quit);
         assert_eq!(parse_key(&[0x1b]), Key::Quit);
@@ -192,8 +192,8 @@ mod tests {
 
     #[test]
     fn other_bytes_are_ignored() {
-        assert_eq!(parse_key(&[b'x']), Key::Ignore);
-        assert_eq!(parse_key(&[b'j']), Key::Ignore);
+        assert_eq!(parse_key(b"x"), Key::Ignore);
+        assert_eq!(parse_key(b"j"), Key::Ignore);
         assert_eq!(parse_key(&[]), Key::Ignore);
     }
 }

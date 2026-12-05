@@ -150,7 +150,7 @@ mod gguf_stress {
                 })
                 .unwrap_or(32) as usize;
             let pos = buf.len();
-            let aligned = (pos + alignment - 1) / alignment * alignment;
+            let aligned = pos.div_ceil(alignment) * alignment;
             buf.resize(aligned, 0);
             // Append 16 bytes of dummy tensor data
             buf.extend_from_slice(&[0xAB; 16]);
@@ -390,13 +390,13 @@ mod gguf_stress {
             .add_meta_i16("test.i16", -32768)
             .add_meta_u32("test.u32", u32::MAX)
             .add_meta_i32("test.i32", i32::MIN)
-            .add_meta_f32("test.f32", 3.14159)
+            .add_meta_f32("test.f32", std::f32::consts::PI)
             .add_meta_bool("test.bool_true", true)
             .add_meta_bool("test.bool_false", false)
             .add_meta_string("test.string", "hello world")
             .add_meta_u64("test.u64", u64::MAX)
             .add_meta_i64("test.i64", i64::MIN)
-            .add_meta_f64("test.f64", 2.718281828)
+            .add_meta_f64("test.f64", std::f64::consts::E)
             .build();
         let header = parse_buf(&data).unwrap();
         assert_eq!(header.metadata.len(), 13);
@@ -1324,7 +1324,7 @@ mod logits_stress {
 
     #[test]
     fn stress_sample_uniform_distribution() {
-        let mut logits = vec![1.0f32; 100];
+        let logits = vec![1.0f32; 100];
         let cfg = SamplingConfig {
             min_p: 0.0,
             temperature: 1.0,
@@ -1521,7 +1521,7 @@ mod logits_stress {
 
     #[test]
     fn stress_sample_two_token_deterministic() {
-        let mut logits = vec![0.0f32, 1000.0];
+        let logits = vec![0.0f32, 1000.0];
         let cfg = SamplingConfig {
             min_p: 0.0,
             temperature: 0.001,
@@ -1659,7 +1659,7 @@ mod logits_stress {
     #[test]
     fn stress_large_scale_sampling() {
         let vocab_size = 128256;
-        let mut logits: Vec<f32> = (0..vocab_size).map(|i| (i as f32).sin()).collect();
+        let logits: Vec<f32> = (0..vocab_size).map(|i| (i as f32).sin()).collect();
         let cfg = SamplingConfig {
             min_p: 0.0,
             temperature: 0.7,
@@ -1964,12 +1964,12 @@ mod mapper_stress {
         // 1.5 GiB model
         let size_1_5g = (1.5_f64 * (1u64 << 30) as f64) as usize;
         let layers = num_layers(size_1_5g);
-        assert!(layers >= 4 && layers <= 5); // 500 MiB windows
+        assert!((4..=5).contains(&layers)); // 500 MiB windows
 
         // 4.58 GiB model (Llama 3.1 8B Q4)
         let size_4_58g = (4.58_f64 * (1u64 << 30) as f64) as usize;
         let layers = num_layers(size_4_58g);
-        assert!(layers >= 9 && layers <= 10);
+        assert!((9..=10).contains(&layers));
 
         // Small model (100 MiB)
         let size_100m = 100 * 1024 * 1024;
@@ -2150,7 +2150,7 @@ mod concurrency_stress {
             .map(|i| {
                 let tok = tok.clone();
                 thread::spawn(move || {
-                    let texts = vec!["abc", "abcd", "a", "b", "c", "d", "ab"];
+                    let texts = ["abc", "abcd", "a", "b", "c", "d", "ab"];
                     for j in 0..500 {
                         let text = texts[j % texts.len()];
                         let ids = tok.encode_no_bos(text);
@@ -2251,10 +2251,10 @@ mod ggml_type_stress {
             GgufValue::I16(-1000),
             GgufValue::U32(u32::MAX),
             GgufValue::I32(i32::MIN),
-            GgufValue::F32(3.14),
+            GgufValue::F32(std::f32::consts::PI),
             GgufValue::U64(u64::MAX),
             GgufValue::I64(i64::MIN),
-            GgufValue::F64(2.71828),
+            GgufValue::F64(std::f64::consts::E),
             GgufValue::Bool(true),
             GgufValue::String("hello".into()),
             GgufValue::Array(vec![GgufValue::U32(1), GgufValue::U32(2)]),
@@ -2278,7 +2278,7 @@ mod fuzz_stress {
     /// Build a tokenizer from random-ish input
     fn fuzz_tokenizer(vocab_size: usize, seed: u64) -> Tokenizer {
         let mut rng = seed;
-        let mut next_rand = |rng: &mut u64| -> u64 {
+        let next_rand = |rng: &mut u64| -> u64 {
             *rng ^= *rng << 13;
             *rng ^= *rng >> 7;
             *rng ^= *rng << 17;
@@ -2421,7 +2421,7 @@ mod fuzz_stress {
             let mut h: Vec<f32> = (0..size).map(|_| next_rand(&mut rng)).collect();
             let w: Vec<f32> = (0..size).map(|_| next_rand(&mut rng) * 2.0).collect();
 
-            let original_rms: f32 = (h.iter().map(|x| x * x).sum::<f32>() / size as f32).sqrt();
+            let _original_rms: f32 = (h.iter().map(|x| x * x).sum::<f32>() / size as f32).sqrt();
             rms_norm_inplace(&mut h, &w, 1e-5).unwrap();
 
             let new_rms: f32 = (h.iter().map(|x| x * x).sum::<f32>() / size as f32).sqrt();

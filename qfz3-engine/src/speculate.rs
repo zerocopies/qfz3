@@ -16,7 +16,7 @@ use std::path::Path;
 
 use crate::logits::SamplingConfig;
 use crate::gguf::GgufHeader;
-use crate::graph::ForwardPass;
+use crate::graph::{ForwardPass, KVType};
 use crate::loader::MappedModel;
 use crate::logits::{distribution, residual, sample_from, Distribution};
 use crate::tokenizer::Tokenizer;
@@ -78,6 +78,7 @@ impl DraftModel {
         target_tokenizer: &Tokenizer,
         context_len: usize,
         n_threads: Option<usize>,
+        kv_type: KVType,
     ) -> Result<Self, String> {
         let p = Path::new(path);
         let header = GgufHeader::from_file(p).map_err(|e| format!("draft model: {e}"))?;
@@ -93,7 +94,7 @@ impl DraftModel {
                 target_tokenizer.vocab_size()
             ));
         }
-        let fwd = ForwardPass::with_threads(&model, context_len as i64, n_threads)
+        let fwd = ForwardPass::with_threads(&model, context_len as i64, n_threads, kv_type)
             .map_err(|e| format!("draft forward pass: {e}"))?;
         Ok(DraftModel {
             fwd,

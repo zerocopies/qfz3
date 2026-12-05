@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process;
 
 use qfz3_engine::engine::Engine;
+use qfz3_engine::graph::KVType;
 use qfz3_engine::gguf::GgufHeader;
 use qfz3_engine::server;
 
@@ -32,6 +33,7 @@ struct Args {
     context_len: Option<usize>,
     draft_model: Option<PathBuf>,
     draft_tokens: Option<usize>,
+    kv_cache: Option<String>,
     help: bool,
 }
 
@@ -103,6 +105,10 @@ fn parse_args() -> Args {
                 i += 1;
                 a.draft_tokens = raw.get(i).and_then(|s| s.parse().ok());
             }
+            "--kv-cache" => {
+                i += 1;
+                a.kv_cache = raw.get(i).cloned();
+            }
             other => eprintln!("[Z.1] warning: unknown argument '{other}'"),
         }
         i += 1;
@@ -145,6 +151,8 @@ OPTIONS:
                              model (same tokenizer family, e.g. a 0.5B draft
                              for a 1.5B target)
         --draft-tokens <N>   Tokens the draft proposes per round [default: 4]
+        --kv-cache <fmt>     KV cache format: f32, q8_0 or q4_0 (K quantized,
+                             V f16) — fits ~2.5-3x more context in the same RAM
     -h, --help               Print this help
 
 EXAMPLES:
@@ -153,6 +161,7 @@ EXAMPLES:
     qfz3 --bench
     qfz3 --serve --port 8080
     qfz3 --chat --draft-model qwen2.5-0.5b-instruct-q4_k_m.gguf
+    qfz3 --chat --kv-cache q8_0
     curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \\
       -d '{{"messages":[{{"role":"user","content":"Hello"}}]}}'
     qfz3 -m ai_playground/gemma-2-2b-it-abliterated.Q5_K_M.gguf -p "Explain RLHF"
@@ -301,12 +310,24 @@ fn main() {
     eprint!("[Z.1] Loading {} … ", model_path.display());
     let _ = io::stderr().flush();
 
+    let kv_type = match args.kv_cache.as_deref() {
+        Some(s) => match KVType::parse(s) {
+            Some(t) => t,
+            None => {
+                eprintln!("[Z.1] warning: unknown KV cache format '{s}' — using f32");
+                KVType::F32
+            }
+        },
+        None => KVType::F32,
+    };
+
     let mut engine = match Engine::load_with_draft(
         model_path.to_str().unwrap(),
         args.draft_model.as_deref().and_then(|p| p.to_str()),
         context_len,
         None,
         args.threads,
+        kv_type,
     ) {
         Ok(e) => {
             eprintln!("OK");
@@ -328,6 +349,12 @@ fn main() {
             engine.draft_tokens
         );
     }
+    let (kv_label, kv_bytes) = engine.kv_info();
+    eprintln!(
+        "[Z.1] KV cache: {} — {:.1} MB",
+        kv_label,
+        kv_bytes as f64 / (1024.0 * 1024.0)
+    );
 
     let max_tokens = args.max_tokens.unwrap_or(512);
 
@@ -422,6 +449,7 @@ fn main() {
             }
             if trimmed == "/stats" {
                 let (used, cap) = engine.kv_usage();
+                let (kv_label, kv_bytes) = engine.kv_info();
                 let s = &engine.sampling;
                 let top_k = match s.top_k {
                     Some(k) => k.to_string(),
@@ -429,11 +457,13 @@ fn main() {
                 };
                 let (has_draft, dk) = engine.draft_info();
                 println!(
-                    "\nKV cache:  {used}/{cap} tokens ({:.0}% full)\n\
+                    "\nKV cache:  {used}/{cap} tokens ({:.0}% full)  [{}, {:.1} MB]\n\
                      Sampling:  temp={}  top-p={}  top-k={top_k}  min-p={}  repeat-penalty={}\n\
                      Speculative: {}\n\
                      Seed:      {}\n",
                     100.0 * used as f64 / cap.max(1) as f64,
+                    kv_label,
+                    kv_bytes as f64 / (1024.0 * 1024.0),
                     s.temperature,
                     s.top_p,
                     s.min_p,

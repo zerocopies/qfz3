@@ -387,7 +387,7 @@ mod tests {
         assert!(c.accepts("\"a\\\"b\\\\\""));
         c.advance("\"a\\\"b\\\\\"");
         assert!(c.is_complete());
-        let mut s = JsonConstraint::new();
+        let s = JsonConstraint::new();
         assert!(!s.accepts("\"a\nb\""));
     }
 

@@ -16,6 +16,7 @@ use crate::generate::{
 };
 use crate::gguf::{GgufHeader, GgufValue};
 use crate::graph::ForwardPass;
+use crate::graph::KVType;
 use crate::loader::MappedModel;
 use crate::logits::SamplingConfig;
 use crate::speculate::{DraftModel, DEFAULT_DRAFT_TOKENS};
@@ -102,7 +103,14 @@ impl Engine {
         system_prompt: Option<&str>,
         n_threads: Option<usize>,
     ) -> Result<Self, String> {
-        Self::load_with_draft(model_path, None, context_len, system_prompt, n_threads)
+        Self::load_with_draft(
+            model_path,
+            None,
+            context_len,
+            system_prompt,
+            n_threads,
+            KVType::F32,
+        )
     }
 
     /// Like `load_with_threads`, but also loads an optional draft model for
@@ -116,6 +124,7 @@ impl Engine {
         context_len: usize,
         system_prompt: Option<&str>,
         n_threads: Option<usize>,
+        kv_type: KVType,
     ) -> Result<Self, String> {
         let path = PathBuf::from(model_path);
 
@@ -133,11 +142,17 @@ impl Engine {
         let model = MappedModel::load(&path).map_err(|e| format!("mmap model: {}", e))?;
         let tokenizer =
             build_tokenizer_from_header(&header).map_err(|e| format!("tokenizer: {}", e))?;
-        let fwd = ForwardPass::with_threads(&model, context_len as i64, n_threads)
+        let fwd = ForwardPass::with_threads(&model, context_len as i64, n_threads, kv_type)
             .map_err(|e| format!("forward pass: {}", e))?;
 
         let draft = match draft_path {
-            Some(p) if !p.is_empty() => Some(DraftModel::load(p, &tokenizer, context_len, n_threads)?),
+            Some(p) if !p.is_empty() => Some(DraftModel::load(
+                p,
+                &tokenizer,
+                context_len,
+                n_threads,
+                kv_type,
+            )?),
             _ => None,
         };
 
@@ -178,6 +193,14 @@ impl Engine {
     /// KV cache occupancy: (used slots, capacity).
     pub fn kv_usage(&self) -> (usize, usize) {
         (self.fwd.kv.head as usize, self.fwd.kv.n_ctx as usize)
+    }
+
+    /// KV cache storage: (format label, allocated bytes).
+    pub fn kv_info(&self) -> (&'static str, usize) {
+        (
+            self.fwd.kv.kv_type.label(),
+            self.fwd.kv.bytes_total,
+        )
     }
 
     /// Fix the sampling RNG seed for reproducible outputs. `None` re-seeds
