@@ -22,6 +22,7 @@ Most local inference tools are **wrappers around llama.cpp**. qfz3 is **not**. I
 
 - **Zero-copy weight loading** — model weights are memory-mapped directly from disk. No heap allocation for weights, ever.
 - **Contiguous KV cache** — a single backend-allocated buffer for all layers; K/V tensors are views into fixed offsets. Zero-copy writes via `ggml_cpy`.
+- **Quantized KV cache** — `--kv-cache q8_0` or `--kv-cache q4_0` stores the K cache in ggml's native Q8_0/Q4_0 block format (V stays f16), cutting per-token KV bytes from 8×embd to 2.1×/1.1× — roughly 2.5–3x more context in the same RAM. Quantization happens on the Rust side with row quantizers ported bit-exactly from ggml's reference kernels (verified against `ggml_quantize_chunk`), so ggml's `mul_mat` vec_dot kernels consume the cache unmodified; the f32 decode outputs are transposed into an f16 position-major cache by the graph's zero-copy `cpy` path.
 - **Batched prefill, streaming decode** — all prompt tokens processed in a single graph pass with a causal mask; `Engine::generate_streaming` yields tokens as they're produced instead of returning one complete string.
 - **Arch-aware chat templating** — instruct format (ChatML vs. Llama-3 headers) is detected from what special tokens actually exist in a model's vocab, not hardcoded per-family. Same principle applies throughout: vocab size, rope dimensions, and EOS tokens are all resolved from the model's own metadata rather than assumed. This is also what let Qwen2 support land without per-family special-casing (see [Models supported](#models-supported)).
 - **Prefix KV cache** — the KV cache is append-only with absolute positions, so any prefix of the cached conversation stays valid. Each turn computes the longest common prefix between the cache and the next prompt, truncates the cache head to it, and prefills only the delta — multi-turn time-to-first-token drops from O(history) to O(new tokens). Eviction rides the same mechanism: when the window fills, the oldest turns are dropped and the kept turns are *reconstructed* from exact recorded token ids — which usually still matches a prefix of the cache, so eviction reuses cached KV instead of re-prefilling from scratch.
@@ -108,6 +109,9 @@ Run with no arguments on an interactive terminal and you get the dotted light-re
     --json               Constrain output to valid JSON
     --threads <N>        CPU threads [default: physical core count]
     --context-len <N>    KV cache context length [default: 4096]
+    --draft-model <path> Enable speculative decoding with a small draft model
+    --draft-tokens <N>   Tokens the draft proposes per round [default: 4]
+    --kv-cache <fmt>     KV cache format: f32, q8_0 or q4_0 [default: f32]
 ```
 
 ### OpenAI-compatible server
@@ -144,6 +148,7 @@ qfz3/
 │   │   ├── tokenizer.rs   — BPE tokenizer, vocab-derived special tokens
 │   │   ├── logits.rs      — sampling (temperature, top-p, top-k, min-p, repetition penalty, seed)
 │   │   ├── speculate.rs   — speculative decoding: draft model proposes, target verifies in one batched forward (rejection sampling)
+│   │   ├── kvquant.rs     — f32→f16 RNE conversion + bit-exact Q8_0/Q4_0 row quantizers for the KV cache
 │   │   ├── gguf.rs        — GGUF format parser
 │   │   ├── ggml_ffi.rs    — raw ggml bindings
 │   │   ├── threads.rs     — physical-core detection for CPU thread pinning
@@ -161,7 +166,7 @@ qfz3 is one component of the **Zero Copies** stack. [buzz-cli](https://github.co
 
 ## Testing & CI
 
-190 tests currently pass across the workspace (unit + stress tests for the tokenizer, mapper, logits/sampling, GGUF hardening, conversation encoding/prefix matching, and the HTTP server's message mapping/SSE framing). Every push and PR runs, via GitHub Actions:
+224 tests currently pass across the workspace (unit + stress tests for the tokenizer, mapper, logits/sampling, GGUF hardening, conversation encoding/prefix matching, the HTTP server's message mapping/SSE framing, KV quantizer bit-exactness against ggml's reference kernels, and byte-level KV cache layout probes against the vendored ggml). Every push and PR runs, via GitHub Actions:
 
 ```bash
 cargo build --release   # ubuntu + macos (see note below)
@@ -196,6 +201,7 @@ Requires a local GGUF model — defaults to `~/qfz3/ai_playground/qwen2.5-coder-
 
 - [ ] Phi-3 fused QKV support
 - [x] Persistent decode graph — built once on the first decode step, then reused with zero rebuilds and zero re-allocs. Self-attention works via a fixed scratch row in the KV cache written in-graph before attention runs, and attention reads the cache through zero-copy strided views. A one-time runtime parity check against the rebuild path permanently falls back if logits ever diverge.
+- [x] Quantized KV cache — `--kv-cache q8_0|q4_0` stores K in ggml-native block format (V as f16), fitting ~2.5–3x more context in the same RAM; Rust-side quantizers are bit-exact with ggml's reference kernels.
 - [ ] Batched decode (multiple sequences)
 - [ ] macOS & Windows support (CI builds all three; only Linux is actively used/tested day-to-day)
 

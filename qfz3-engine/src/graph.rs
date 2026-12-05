@@ -136,6 +136,60 @@ impl LlamaHparams {
 // Tensors are allocated in a proper backend buffer (not ggml's internal pool).
 // This is required so that both ggml_cpy (prefill, inside graph) and
 // ggml_backend_tensor_set (decode, outside graph) can write to them.
+//
+// Layouts (chosen to match llama.cpp's non-flash-attention KV handling):
+//   K cache: [n_head_kv*head_dim, n_ctx+1]  -- value-major, one row per position
+//   V cache: [n_ctx+1, n_head_kv*head_dim]  -- position-major
+// Position-major V is what lets attention read it as a zero-copy strided view
+// whose contraction dim (ne0) is the position axis: mul_mat(v_view, kq) with
+// A.ne0 == B.ne0 == kv_len. A value-major V cache cannot be viewed that way
+// (ggml views inherit nb0 = element size, so the position axis can't become
+// the contraction dim) -- which is exactly the bug the layout probe caught.
+//
+// [REMEMBER: ggml's dup kernel ABORTS on quantized-src cpy, so quantized
+//  cache rows can never be dequantized in-graph -- reads go through mul_mat,
+//  which natively consumes quantized src0 and auto-converts the F32 operand.]
+
+/// Storage format of the KV cache. Quantized modes store K as Q8_0/Q4_0 and
+/// V as F16 (this ggml can only consume quantized V through flash attention,
+/// which the engine doesn't use -- llama.cpp enforces the same restriction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KVType {
+    F32,
+    Q8_0,
+    Q4_0,
+}
+
+impl KVType {
+    pub fn parse(s: &str) -> Option<KVType> {
+        match s.to_ascii_lowercase().as_str() {
+            "f32" | "f16" => Some(KVType::F32),
+            "q8_0" => Some(KVType::Q8_0),
+            "q4_0" => Some(KVType::Q4_0),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            KVType::F32 => "f32",
+            KVType::Q8_0 => "q8_0",
+            KVType::Q4_0 => "q4_0",
+        }
+    }
+
+    fn k_type_id(&self) -> i32 {
+        match self {
+            KVType::F32 => 0,
+            KVType::Q8_0 => 8, // GGML_TYPE_Q8_0
+            KVType::Q4_0 => 2, // GGML_TYPE_Q4_0
+        }
+    }
+
+    fn k_quantized(&self) -> bool {
+        !matches!(self, KVType::F32)
+    }
+}
 
 pub struct KVCache {
     pub ctx: *mut ffi::ggml_context,          // tensor descriptors
@@ -144,6 +198,20 @@ pub struct KVCache {
     pub v: Vec<*mut ffi::ggml_tensor>,
     pub n_ctx: i64,
     pub head: i64,
+    /// Active storage format (may have fallen back from the requested one).
+    pub kv_type: KVType,
+    /// K tensors: [n_head_kv*head_dim, n_ctx+1], one row per position.
+    pub k_row_bytes: usize,
+    /// Byte stride of one K head inside a row (view_3d nb2).
+    pub k_head_row_bytes: usize,
+    /// V tensors: element size (4 f32 / 2 f16).
+    pub v_elem: usize,
+    /// V tensors: byte stride between positions (also the value-axis step).
+    pub v_pos_stride: usize,
+    /// V tensors: byte stride of one head (view_3d nb2).
+    pub v_head_stride: usize,
+    /// Total cache bytes allocated (for /stats).
+    pub bytes_total: usize,
 }
 unsafe impl Send for KVCache {}
 
@@ -164,9 +232,28 @@ impl KVCache {
         head_dim: i64,
         n_ctx: i64,
         backend: ffi::ggml_backend_t,
+        kv_type: KVType,
     ) -> Self {
-        let bytes_per = (n_head_kv * head_dim * (n_ctx + 1) * 4) as usize; // F32
-        let total_data = bytes_per * n_layers * 2 + 1024;
+        let vals = (n_head_kv * head_dim) as usize;
+
+        // K storage: one row per position in the cache's own format.
+        let k_type_id = kv_type.k_type_id();
+        let k_row_bytes = crate::kvquant::row_bytes(k_type_id, vals);
+        let k_head_row_bytes = crate::kvquant::row_bytes(k_type_id, head_dim as usize);
+        // V storage: position-major; F16 whenever the cache is quantized.
+        let v_type_id = if kv_type.k_quantized() { 1 } else { 0 }; // GGML_TYPE_F16 / F32
+        let v_elem = if kv_type.k_quantized() { 2 } else { 4 };
+        let v_pos_stride = v_elem * ((n_ctx + 1) as usize);
+        let v_head_stride = v_pos_stride * head_dim as usize;
+
+        let k_bytes = k_row_bytes * (n_ctx + 1) as usize;
+        let v_bytes = v_pos_stride * vals;
+        // Pad per-tensor regions to 64 bytes so every backend_tensor_alloc
+        // offset stays alignment-safe regardless of block sizes.
+        let k_pad = (k_bytes + 63) & !63;
+        let v_pad = (v_bytes + 63) & !63;
+        let total_data = (k_pad + v_pad) * n_layers + 1024;
+        let bytes_total = total_data - 1024;
 
         // Allocate data in a backend-registered buffer so buffer pointer is non-NULL
         let data_buf = unsafe { ffi::ggml_backend_alloc_buffer(backend, total_data) };
@@ -186,30 +273,43 @@ impl KVCache {
 
         for i in 0..n_layers {
             unsafe {
-                let kt = ffi::ggml_new_tensor_2d(ctx, 0, n_head_kv * head_dim, n_ctx);
+                let kt = ffi::ggml_new_tensor_2d(ctx, k_type_id, vals as i64, n_ctx + 1);
                 ffi::ggml_backend_tensor_alloc(
                     data_buf,
                     kt,
-                    (buf_base + i * bytes_per) as *mut c_void,
+                    (buf_base + i * k_pad) as *mut c_void,
                 );
                 k.push(kt);
 
-                let vt = ffi::ggml_new_tensor_2d(ctx, 0, n_head_kv * head_dim, n_ctx);
+                // Position-major: ne = [n_ctx+1, n_head_kv*head_dim]
+                let vt = ffi::ggml_new_tensor_2d(ctx, v_type_id, n_ctx + 1, vals as i64);
                 ffi::ggml_backend_tensor_alloc(
                     data_buf,
                     vt,
-                    (buf_base + n_layers * bytes_per + i * bytes_per) as *mut c_void,
+                    (buf_base + n_layers * k_pad + i * v_pad) as *mut c_void,
                 );
                 v.push(vt);
             }
         }
 
-        // Zero-initialise so unused positions are benign
-        let zeros = vec![0.0f32; (n_head_kv * head_dim * n_ctx) as usize];
+        // Zero-initialise so unused positions are benign. All-zero bytes are a
+        // valid zero in every supported format (f32/f16 +0.0, d=0 blocks).
+        let zeros_k = vec![0u8; k_bytes];
+        let zeros_v = vec![0u8; v_bytes];
         for i in 0..n_layers {
             unsafe {
-                ffi::ggml_backend_tensor_set(k[i], zeros.as_ptr() as *const c_void, 0, bytes_per);
-                ffi::ggml_backend_tensor_set(v[i], zeros.as_ptr() as *const c_void, 0, bytes_per);
+                ffi::ggml_backend_tensor_set(
+                    k[i],
+                    zeros_k.as_ptr() as *const c_void,
+                    0,
+                    k_bytes,
+                );
+                ffi::ggml_backend_tensor_set(
+                    v[i],
+                    zeros_v.as_ptr() as *const c_void,
+                    0,
+                    v_bytes,
+                );
             }
         }
 
@@ -220,6 +320,13 @@ impl KVCache {
             v,
             n_ctx,
             head: 0,
+            kv_type,
+            k_row_bytes,
+            k_head_row_bytes,
+            v_elem,
+            v_pos_stride,
+            v_head_stride,
+            bytes_total,
         }
     }
 
@@ -264,13 +371,21 @@ unsafe impl Send for LlamaGraph {}
 
 impl LlamaGraph {
     pub fn new(model: &MappedModel, n_ctx: i64) -> Result<Self> {
-        Self::with_threads(model, n_ctx, None)
+        Self::with_threads(model, n_ctx, None, KVType::F32)
     }
 
     /// Like `new`, but overrides the CPU-backend thread count. `None` pins to
     /// the machine's physical core count (falls back to logical parallelism
-    /// where the OS doesn't expose physical topology).
-    pub fn with_threads(model: &MappedModel, n_ctx: i64, n_threads: Option<usize>) -> Result<Self> {
+    /// where the OS doesn't expose physical topology). `kv_type` selects the
+    /// KV cache storage format; quantized formats need head_dim and the GQA
+    /// row width divisible by the 32-element quant block, so unsupported
+    /// geometries silently fall back to F32 with a log line.
+    pub fn with_threads(
+        model: &MappedModel,
+        n_ctx: i64,
+        n_threads: Option<usize>,
+        kv_type: KVType,
+    ) -> Result<Self> {
         let hp = LlamaHparams::from_model(model);
         let backend = unsafe { ffi::ggml_backend_cpu_init() };
         if backend.is_null() {
@@ -291,6 +406,23 @@ impl LlamaGraph {
             hp.n_rot,
             hp.freq_base
         );
+        // Q8_0/Q4_0 blocks span 32 consecutive values along ne0; both the K
+        // row width (ne0 of the stored tensor) and the per-head split done by
+        // the attention views must land on block boundaries.
+        let kv_type = if kv_type.k_quantized()
+            && (hp.head_dim() % 32 != 0 || (hp.n_head_kv * hp.head_dim()) % 32 != 0)
+        {
+            log::warn!(
+                "[Z.1 Graph] {} KV cache unsupported for head_dim={} n_head_kv={} (needs multiples of 32) -- using f32",
+                kv_type.label(),
+                hp.head_dim(),
+                hp.n_head_kv
+            );
+            KVType::F32
+        } else {
+            kv_type
+        };
+
         // Pass backend so KV tensors land in a backend-registered buffer
         let kv = KVCache::new(
             hp.n_layer as usize,
@@ -298,6 +430,15 @@ impl LlamaGraph {
             hp.head_dim(),
             n_ctx,
             backend,
+            kv_type,
+        );
+        log::info!(
+            "[Z.1 Graph] KV cache: {} K + {} V, {:.1} MB ({} layers, n_ctx={})",
+            kv.kv_type.label(),
+            if kv.kv_type.k_quantized() { "f16" } else { "f32" },
+            kv.bytes_total as f64 / (1024.0 * 1024.0),
+            hp.n_layer,
+            n_ctx
         );
         Ok(LlamaGraph {
             hp,
@@ -333,7 +474,11 @@ impl LlamaGraph {
         let n_ctx = self.kv.n_ctx;
         let hd = hp.head_dim();
         let n_tokens = 1i64;
-        let kv_row_stride = (hp.n_head_kv * hd * 4) as usize;
+        let k_row_bytes = self.kv.k_row_bytes;
+        let k_head_row_bytes = self.kv.k_head_row_bytes;
+        let v_elem = self.kv.v_elem;
+        let v_pos_stride = self.kv.v_pos_stride;
+        let v_head_stride = self.kv.v_head_stride;
 
         // Input buffer: token(4B) + gap + pos(4B) + gap + mask((n_ctx+1)×4B)
         let mask_bytes = ((n_ctx + 1) * 4) as usize;
@@ -504,22 +649,26 @@ impl LlamaGraph {
                     self.kv.k[layer],
                     hp.n_head_kv * hd,
                     1,
-                    kv_row_stride,
-                    n_ctx as usize * kv_row_stride,
+                    k_row_bytes,
+                    n_ctx as usize * k_row_bytes,
                 )
             };
+            // V cache is position-major, so the scratch "row" is a single
+            // position (column of values); the f32 [vals, 1] output is
+            // transposed to [1, vals] before the copy.
             let v_scratch = unsafe {
                 ffi::ggml_view_2d(
                     ctx,
                     self.kv.v[layer],
-                    hp.n_head_kv * hd,
                     1,
-                    kv_row_stride,
-                    n_ctx as usize * kv_row_stride,
+                    hp.n_head_kv * hd,
+                    v_pos_stride,
+                    n_ctx as usize * v_elem,
                 )
             };
+            let v_flat_t = unsafe { ffi::ggml_transpose(ctx, v_flat) };
             let k_cpy = unsafe { ffi::ggml_cpy(ctx, k_flat, k_scratch) };
-            let v_cpy = unsafe { ffi::ggml_cpy(ctx, v_flat, v_scratch) };
+            let v_cpy = unsafe { ffi::ggml_cpy(ctx, v_flat_t, v_scratch) };
             unsafe {
                 ffi::ggml_build_forward_expand(graph, k_cpy);
                 ffi::ggml_build_forward_expand(graph, v_cpy);
@@ -537,11 +686,13 @@ impl LlamaGraph {
                     hd,
                     n_ctx + 1,
                     hp.n_head_kv,
-                    kv_row_stride,
-                    (hd * 4) as usize,
+                    k_row_bytes,
+                    k_head_row_bytes,
                     0,
                 )
             };
+            // Position-major V: view(l, d, h) = V[position l, value h*hd + d],
+            // so mul_mat contracts over positions directly.
             let v_perm = unsafe {
                 ffi::ggml_view_3d(
                     ctx,
@@ -549,8 +700,8 @@ impl LlamaGraph {
                     n_ctx + 1,
                     hd,
                     hp.n_head_kv,
-                    kv_row_stride,
-                    (hd * 4) as usize,
+                    v_pos_stride,
+                    v_head_stride,
                     0,
                 )
             };
@@ -662,7 +813,6 @@ impl LlamaGraph {
         let hd = hp.head_dim();
         let n_ctx = self.kv.n_ctx;
         let kv_head = self.kv.head;
-        let kv_row_stride = (hp.n_head_kv * hd * 4) as usize;
 
         if kv_head >= n_ctx {
             bail!("[Z.1 Decode] KV cache full ({}/{})", kv_head, n_ctx);
@@ -702,36 +852,76 @@ impl LlamaGraph {
             bail!("[Z.1 Decode] compute failed status={}", status);
         }
 
-        // Write K/V for this token into the cache at position kv_head
+        // Write K/V for this token into the cache at position kv_head. The
+        // graph already copied both into the fixed scratch rows in-graph; the
+        // real slot's offset moves every step, so it is written from Rust in
+        // the cache's own storage format.
         let kv_elem = (hp.n_head_kv * hd) as usize;
+        let k_row_bytes = self.kv.k_row_bytes;
+        let v_elem = self.kv.v_elem;
+        let v_pos_stride = self.kv.v_pos_stride;
         let mut buf = vec![0.0f32; kv_elem];
+        let mut kq_bytes = vec![0u8; k_row_bytes];
+        let mut vh = [0u8; 2];
         for layer in 0..hp.n_layer as usize {
             unsafe {
                 ffi::ggml_backend_tensor_get(
                     self.d_k_out[layer],
                     buf.as_mut_ptr() as *mut c_void,
                     0,
-                    kv_row_stride,
+                    kv_elem * 4,
                 );
-                ffi::ggml_backend_tensor_set(
-                    self.kv.k[layer],
-                    buf.as_ptr() as *const c_void,
-                    kv_head as usize * kv_row_stride,
-                    kv_row_stride,
-                );
+                match self.kv.kv_type {
+                    KVType::F32 => {
+                        ffi::ggml_backend_tensor_set(
+                            self.kv.k[layer],
+                            buf.as_ptr() as *const c_void,
+                            kv_head as usize * k_row_bytes,
+                            k_row_bytes,
+                        );
+                    }
+                    KVType::Q8_0 | KVType::Q4_0 => {
+                        if self.kv.kv_type == KVType::Q8_0 {
+                            crate::kvquant::quantize_row_q8_0(&buf, &mut kq_bytes);
+                        } else {
+                            crate::kvquant::quantize_row_q4_0(&buf, &mut kq_bytes);
+                        }
+                        ffi::ggml_backend_tensor_set(
+                            self.kv.k[layer],
+                            kq_bytes.as_ptr() as *const c_void,
+                            kv_head as usize * k_row_bytes,
+                            k_row_bytes,
+                        );
+                    }
+                }
 
                 ffi::ggml_backend_tensor_get(
                     self.d_v_out[layer],
                     buf.as_mut_ptr() as *mut c_void,
                     0,
-                    kv_row_stride,
+                    kv_elem * 4,
                 );
-                ffi::ggml_backend_tensor_set(
-                    self.kv.v[layer],
-                    buf.as_ptr() as *const c_void,
-                    kv_head as usize * kv_row_stride,
-                    kv_row_stride,
-                );
+                // Position-major V: each value lives at its own strided offset.
+                for (i, &val) in buf.iter().enumerate() {
+                    let off = kv_head as usize * v_elem + i * v_pos_stride;
+                    if v_elem == 2 {
+                        let h = crate::kvquant::f32_to_f16(val).to_le_bytes();
+                        vh.copy_from_slice(&h);
+                        ffi::ggml_backend_tensor_set(
+                            self.kv.v[layer],
+                            vh.as_ptr() as *const c_void,
+                            off,
+                            2,
+                        );
+                    } else {
+                        ffi::ggml_backend_tensor_set(
+                            self.kv.v[layer],
+                            &val as *const f32 as *const c_void,
+                            off,
+                            4,
+                        );
+                    }
+                }
             }
         }
 
@@ -907,7 +1097,11 @@ impl LlamaGraph {
         let hd = hp.head_dim();
         let kv_head = self.kv.head;
         let kv_len = kv_head + n_tokens;
-        let kv_row_stride = (hp.n_head_kv * hd * 4) as usize;
+        let k_row_bytes = self.kv.k_row_bytes;
+        let k_head_row_bytes = self.kv.k_head_row_bytes;
+        let v_elem = self.kv.v_elem;
+        let v_pos_stride = self.kv.v_pos_stride;
+        let v_head_stride = self.kv.v_head_stride;
 
         if kv_len > self.kv.n_ctx {
             unsafe {
@@ -1006,61 +1200,62 @@ impl LlamaGraph {
                     self.kv.k[layer],
                     hp.n_head_kv * hd,
                     n_tokens,
-                    kv_row_stride,
-                    kv_head as usize * kv_row_stride,
+                    k_row_bytes,
+                    kv_head as usize * k_row_bytes,
                 )
             };
+            // V cache is position-major: the [vals, n_tokens] f32 block is
+            // transposed to [n_tokens, vals] so one cache row per token lands
+            // in the position-major layout.
             let v_write = unsafe {
                 ffi::ggml_view_2d(
                     ctx,
                     self.kv.v[layer],
-                    hp.n_head_kv * hd,
                     n_tokens,
-                    kv_row_stride,
-                    kv_head as usize * kv_row_stride,
+                    hp.n_head_kv * hd,
+                    v_pos_stride,
+                    kv_head as usize * v_elem,
                 )
             };
+            let v_flat_t = unsafe { ffi::ggml_transpose(ctx, v_flat) };
 
             let k_cpy = unsafe { ffi::ggml_cpy(ctx, k_flat, k_write) };
-            let v_cpy = unsafe { ffi::ggml_cpy(ctx, v_flat, v_write) };
+            let v_cpy = unsafe { ffi::ggml_cpy(ctx, v_flat_t, v_write) };
             unsafe {
                 ffi::ggml_build_forward_expand(graph, k_cpy);
                 ffi::ggml_build_forward_expand(graph, v_cpy);
             }
 
-            // Read K/V history [0..kv_len]
-            let k_read = unsafe {
-                ffi::ggml_view_2d(
-                    ctx,
-                    self.kv.k[layer],
-                    hp.n_head_kv * hd,
-                    kv_len,
-                    kv_row_stride,
-                    0,
-                )
-            };
-            let v_read = unsafe {
-                ffi::ggml_view_2d(
-                    ctx,
-                    self.kv.v[layer],
-                    hp.n_head_kv * hd,
-                    kv_len,
-                    kv_row_stride,
-                    0,
-                )
-            };
-
-            let k_3d = unsafe {
-                ffi::ggml_reshape_3d(ctx, ffi::ggml_cont(ctx, k_read), hd, hp.n_head_kv, kv_len)
-            };
-            let v_3d = unsafe {
-                ffi::ggml_reshape_3d(ctx, ffi::ggml_cont(ctx, v_read), hd, hp.n_head_kv, kv_len)
-            };
-
+            // Read K/V history [0..kv_len] as zero-copy strided views --
+            // identical semantics to the decode graph's attention inputs, and
+            // valid for every cache format (mul_mat consumes quantized src0
+            // natively and auto-converts the F32 operand).
             let scale = 1.0 / (hd as f32).sqrt();
             let q_perm = unsafe { ffi::ggml_permute(ctx, q, 0, 2, 1, 3) };
-            let k_perm = unsafe { ffi::ggml_cont(ctx, ffi::ggml_permute(ctx, k_3d, 0, 2, 1, 3)) };
-            let v_perm = unsafe { ffi::ggml_cont(ctx, ffi::ggml_permute(ctx, v_3d, 1, 2, 0, 3)) };
+            let k_perm = unsafe {
+                ffi::ggml_view_3d(
+                    ctx,
+                    self.kv.k[layer],
+                    hd,
+                    kv_len,
+                    hp.n_head_kv,
+                    k_row_bytes,
+                    k_head_row_bytes,
+                    0,
+                )
+            };
+            let v_perm = unsafe {
+                ffi::ggml_view_3d(
+                    ctx,
+                    self.kv.v[layer],
+                    kv_len,
+                    hd,
+                    hp.n_head_kv,
+                    v_pos_stride,
+                    v_head_stride,
+                    0,
+                )
+            };
 
             let kq = unsafe { ffi::ggml_scale(ctx, ffi::ggml_mul_mat(ctx, k_perm, q_perm), scale) };
             let kq = unsafe { ffi::ggml_soft_max_ext(ctx, kq, inp_mask, 1.0, 0.0) };

@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod generate;
+pub mod kvquant;
 pub mod ggml_ffi;
 pub mod gguf;
 pub mod graph;
