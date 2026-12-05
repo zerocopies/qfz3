@@ -189,23 +189,32 @@ pub fn apply_repeat_penalty(logits: &mut [f32], recent: &[u32], penalty: f32) {
     }
 }
 
-/// Draw the next token id from `logits` using the provided config and an rng seed.
+/// A truncated, renormalised sampling distribution: candidate token indices
+/// sorted descending by probability, with their (renormalised) probabilities.
+/// Produced by `distribution`; consumed by `sample_from`, `prob_of`, and the
+/// speculative-decoding accept/reject maths in speculate.rs.
+#[derive(Debug, Clone)]
+pub struct Distribution {
+    pub indices: Vec<usize>,
+    pub probs: Vec<f32>,
+}
+
+/// Build the sampling distribution for `logits` without drawing a token.
 ///
-/// Algorithm:
+/// Pipeline (identical to what `sample_token` has always done):
 ///   1. Apply repeat penalty
 ///   2. Scale by 1/temperature
 ///   3. Optionally filter to top-k
 ///   4. Softmax
-///   5. Filter to top-p nucleus
-///   6. Sample from the remaining distribution
+///   5. Min-p filter
+///   6. Filter to top-p nucleus, re-normalise
 ///
-/// `rng_state` is a mutable u64 used as a simple xorshift64 RNG — no dependency needed.
-pub fn sample_token(
+/// `logits` is mutated in place (penalty + temperature scaling).
+pub fn distribution(
     logits: &mut [f32],
     cfg: &SamplingConfig,
     recent: &[u32],
-    rng_state: &mut u64,
-) -> Result<u32, LogitError> {
+) -> Result<Distribution, LogitError> {
     cfg.validate()?;
     if logits.is_empty() {
         return Err(LogitError::EmptyLogits);
@@ -277,19 +286,81 @@ pub fn sample_token(
         *e /= nucleus_sum;
     }
 
-    // 6. Sample with xorshift64
+    Ok(Distribution { indices, probs: exps })
+}
+
+/// Draw a token id from a built distribution with the xorshift64 RNG.
+pub fn sample_from(dist: &Distribution, rng_state: &mut u64) -> u32 {
     let r = xorshift64(rng_state);
     let threshold = (r as f32) / (u64::MAX as f32);
     let mut cum2 = 0.0f32;
-    for (&idx, &p) in indices.iter().zip(exps.iter()) {
+    for (&idx, &p) in dist.indices.iter().zip(dist.probs.iter()) {
         cum2 += p;
         if threshold <= cum2 {
-            return Ok(idx as u32);
+            return idx as u32;
         }
     }
 
     // Fallback: return the top token (should never reach here)
-    Ok(indices[0] as u32)
+    dist.indices[0] as u32
+}
+
+/// Probability a distribution assigns to `token` (0.0 when it was truncated away).
+pub fn prob_of(dist: &Distribution, token: u32) -> f32 {
+    let idx = token as usize;
+    dist.indices
+        .iter()
+        .position(|&i| i == idx)
+        .and_then(|p| dist.probs.get(p).copied())
+        .unwrap_or(0.0)
+}
+
+/// Residual distribution max(p − q, 0), renormalised — the correction target
+/// for speculative sampling after a rejected draft token. Returns None when
+/// p ≤ q everywhere (the caller then samples from p directly).
+pub fn residual(p: &Distribution, q: &Distribution) -> Option<Distribution> {
+    let mut indices = Vec::with_capacity(p.indices.len());
+    let mut probs = Vec::with_capacity(p.indices.len());
+    for (&idx, &pp) in p.indices.iter().zip(p.probs.iter()) {
+        let r = pp - prob_of(q, idx as u32);
+        if r > 0.0 {
+            indices.push(idx);
+            probs.push(r);
+        }
+    }
+    if indices.is_empty() {
+        return None;
+    }
+    let sum: f32 = probs.iter().sum();
+    for x in probs.iter_mut() {
+        *x /= sum;
+    }
+    Some(Distribution { indices, probs })
+}
+
+/// Draw the next token id from `logits` using the provided config and an rng seed.
+///
+/// Algorithm:
+///   1. Apply repeat penalty
+///   2. Scale by 1/temperature
+///   3. Optionally filter to top-k
+///   4. Softmax
+///   5. Filter to top-p nucleus
+///   6. Sample from the remaining distribution
+///
+/// `rng_state` is a mutable u64 used as a simple xorshift64 RNG — no dependency needed.
+pub fn sample_token(
+    logits: &mut [f32],
+    cfg: &SamplingConfig,
+    recent: &[u32],
+    rng_state: &mut u64,
+) -> Result<u32, LogitError> {
+    cfg.validate()?;
+    if logits.is_empty() {
+        return Err(LogitError::EmptyLogits);
+    }
+    let dist = distribution(logits, cfg, recent)?;
+    Ok(sample_from(&dist, rng_state))
 }
 
 // ── xorshift64 RNG ────────────────────────────────────────────────────────────

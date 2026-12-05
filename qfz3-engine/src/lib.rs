@@ -8,6 +8,7 @@ pub mod loader;
 pub mod logits;
 pub mod mapper;
 pub mod server;
+pub mod speculate;
 pub mod threads;
 pub mod tokenizer;
 

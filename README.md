@@ -28,6 +28,7 @@ Most local inference tools are **wrappers around llama.cpp**. qfz3 is **not**. I
 - **Real multi-turn with sliding-window eviction** — conversation state (KV cache + turn records) persists across turns; follow-up messages append rather than reprocessing history from scratch. When a conversation grows past the context window, the oldest turns are evicted and the sequence is rebuilt from what remains, instead of hard-failing once the window fills up.
 - **Thread count pinned to physical cores** — the ggml CPU backend is pinned to the machine's *physical* core count (detected at runtime from the kernel's CPU topology on Linux, falling back to logical parallelism) rather than left at ggml's default, which can pick the hyperthreaded count. Override with `--threads N`. Benchmarked ~6-9% faster decode in back-to-back A/B runs; see `graph.rs` for the measurement.
 - **Grammar-constrained (JSON) sampling** — `--json` / `/json` / `response_format: json_object` mask tokens against a JSON prefix validator before sampling: structure (objects, arrays, strings, escapes, literals) is strict, EOS is held until the JSON is complete, and the mask drops itself rather than NaN-ing if the vocabulary can't continue.
+- **Speculative decoding** — `--draft-model <path>` loads a small sibling model (same tokenizer, e.g. Qwen2.5-0.5B drafting for a 1.5B target). The draft autoregressively proposes k tokens (`--draft-tokens`, default 4); the target verifies them in one batched forward and accepts the longest agreeing prefix, with rejection sampling (Leviathan et al. 2023) keeping the output distribution identical to plain sampling. Accepted tokens cost one batched prefill instead of sequential decodes — typically ~2x decode throughput on CPU, scaling with the draft acceptance rate shown in generation stats and `/stats`.
 - **OpenAI-compatible local server** — `--serve` exposes `POST /v1/chat/completions` (JSON or SSE streaming), `GET /v1/models`, and `GET /health` on `127.0.0.1` only, so anything that speaks the OpenAI API can use qfz3 as a drop-in local backend.
 
 ---
@@ -140,6 +141,7 @@ qfz3/
 │   │   ├── loader.rs      — GGUF loader + zero-copy mmap
 │   │   ├── tokenizer.rs   — BPE tokenizer, vocab-derived special tokens
 │   │   ├── logits.rs      — sampling (temperature, top-p, top-k, min-p, repetition penalty, seed)
+│   │   ├── speculate.rs   — speculative decoding: draft model proposes, target verifies in one batched forward (rejection sampling)
 │   │   ├── gguf.rs        — GGUF format parser
 │   │   ├── ggml_ffi.rs    — raw ggml bindings
 │   │   ├── threads.rs     — physical-core detection for CPU thread pinning

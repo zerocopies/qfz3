@@ -1820,6 +1820,7 @@ mod generate_stress {
             generated_tokens: 0,
             prompt_ms: 100.0,
             generate_ms: 0.0,
+            ..Default::default()
         };
         assert_eq!(stats.tokens_per_second(), 0.0);
     }
@@ -1831,6 +1832,7 @@ mod generate_stress {
             generated_tokens: 1000,
             prompt_ms: 0.01,
             generate_ms: 1.0,
+            ..Default::default()
         };
         // 1000 tokens / 1ms = 1000 tok/s
         assert_eq!(stats.tokens_per_second(), 1_000_000.0);
@@ -1843,6 +1845,7 @@ mod generate_stress {
             generated_tokens: 1,
             prompt_ms: 1000.0,
             generate_ms: 1_000_000.0, // ~16 minutes
+            ..Default::default()
         };
         assert!((stats.tokens_per_second() - 0.001).abs() < 0.0001);
     }
@@ -1854,6 +1857,7 @@ mod generate_stress {
             generated_tokens: 500,
             prompt_ms: 2000.0,
             generate_ms: 10000.0,
+            ..Default::default()
         };
         let display = format!("{stats}");
         assert!(display.contains("100"));
@@ -2060,6 +2064,7 @@ mod concurrency_stress {
                             generated_tokens: i * 200 + j,
                             prompt_ms: (i as f64) * 100.0 + (j as f64),
                             generate_ms: (i as f64) * 1000.0 + (j as f64),
+                            ..Default::default()
                         };
                         let _tps = stats.tokens_per_second();
                         let _display = format!("{stats}");

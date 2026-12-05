@@ -20,7 +20,11 @@ use std::time::Instant;
 
 use crate::graph::{ForwardError, ForwardPass};
 use crate::loader::MappedModel;
-use crate::logits::{rng_seed_from_time, sample_token, LogitError, SamplingConfig};
+use crate::logits::{
+    distribution, prob_of, rng_seed_from_time, sample_from, sample_token, Distribution, LogitError,
+    SamplingConfig,
+};
+use crate::speculate::{accept, sample_correction, uniform, DraftModel};
 use crate::tokenizer::Tokenizer;
 
 // ── Error type ────────────────────────────────────────────────────────────────
@@ -106,6 +110,12 @@ pub struct GenerateStats {
     pub generated_tokens: usize,
     pub prompt_ms: f64,
     pub generate_ms: f64,
+    /// Speculative decoding: verify rounds run.
+    pub draft_rounds: usize,
+    /// Speculative decoding: tokens the draft proposed.
+    pub draft_proposed: usize,
+    /// Speculative decoding: proposals the target accepted.
+    pub draft_accepted: usize,
 }
 
 impl GenerateStats {
@@ -114,6 +124,14 @@ impl GenerateStats {
             return 0.0;
         }
         self.generated_tokens as f64 / (self.generate_ms / 1000.0)
+    }
+
+    /// Draft acceptance rate over proposed tokens (0.0 when speculation never ran).
+    pub fn draft_acceptance(&self) -> f64 {
+        if self.draft_proposed == 0 {
+            return 0.0;
+        }
+        self.draft_accepted as f64 / self.draft_proposed as f64
     }
 }
 
@@ -127,8 +145,143 @@ impl std::fmt::Display for GenerateStats {
             self.generated_tokens,
             self.generate_ms,
             self.tokens_per_second(),
-        )
+        )?;
+        if self.draft_rounds > 0 {
+            write!(
+                f,
+                " | speculative: {} rounds, {:.0}% drafts accepted",
+                self.draft_rounds,
+                100.0 * self.draft_acceptance(),
+            )?;
+        }
+        Ok(())
     }
+}
+
+// ─── Speculative decoding ─────────────────────────────────────────────────────
+
+/// Borrowed draft model + proposal count handed into the generation loop.
+pub struct DraftSpec<'a> {
+    pub draft: &'a mut DraftModel,
+    /// Tokens the draft proposes per verify round.
+    pub k: usize,
+}
+
+/// One speculative verify round.
+struct SpecRound {
+    /// Tokens to emit: the round's seed token plus every accepted draft.
+    tokens: Vec<u32>,
+    /// Sampled-but-not-emitted continuation (correction or bonus token).
+    next_token: u32,
+    /// An accepted draft was EOS — stop after emitting.
+    hit_eos: bool,
+    draft_proposed: usize,
+    draft_accepted: usize,
+}
+
+/// Shared per-call context for a speculative verify round.
+struct RoundCtx<'a> {
+    fwd: &'a mut ForwardPass,
+    model: &'a MappedModel,
+    tok: &'a Tokenizer,
+    sampling: &'a SamplingConfig,
+    recent: &'a [u32],
+    rng: &'a mut u64,
+}
+
+/// Run one speculative verify round. `next_token` must be sampled but not yet
+/// emitted or processed by either cache. Returns None when speculation should
+/// be disabled for the rest of this call (capacity exhausted) — both caches
+/// are left with the same head either way.
+fn spec_round(
+    ctx: &mut RoundCtx<'_>,
+    sp: &mut DraftSpec<'_>,
+    next_token: u32,
+) -> Result<Option<SpecRound>, GenerateError> {
+    let RoundCtx {
+        fwd,
+        model,
+        tok,
+        sampling,
+        recent,
+        rng,
+    } = ctx;
+    let draft = &mut sp.draft;
+    let draft_k = sp.k;
+    let fwd = &mut **fwd;
+    let rng = &mut **rng;
+    let h = fwd.kv.head;
+    let drafted = draft.propose(next_token, sampling, recent, rng, draft_k);
+    if drafted.is_empty() {
+        return Ok(None);
+    }
+    if h + (drafted.len() + 1) as i64 > fwd.kv.n_ctx {
+        // Not enough room for the verify batch — rewind the draft and fall
+        // back to the plain per-token path.
+        draft.fwd.kv.head = h;
+        return Ok(None);
+    }
+
+    let mut inputs = vec![next_token as i32];
+    inputs.extend(drafted.iter().map(|(t, _)| *t as i32));
+    let mut all_logits = fwd
+        .forward_all(model, &inputs, h as i32)
+        .map_err(|e| ForwardError::AllocationFailed(e.to_string()))?;
+
+    let mut accepted: Vec<u32> = Vec::new();
+    let mut hit_eos = false;
+    let mut rejection: Option<(Distribution, Distribution)> = None;
+    for (i, (d_tok, q_dist)) in drafted.iter().enumerate() {
+        let mut p_logits = std::mem::take(&mut all_logits[i]);
+        let p = distribution(&mut p_logits, sampling, recent)?;
+        let u = uniform(rng);
+        if accept(prob_of(&p, *d_tok), prob_of(q_dist, *d_tok), u) {
+            accepted.push(*d_tok);
+            if tok.is_eos(*d_tok) {
+                hit_eos = true;
+                break;
+            }
+        } else {
+            rejection = Some((p, q_dist.clone()));
+            break;
+        }
+    }
+
+    let n_accepted = accepted.len();
+    let (correction, head_after) = if hit_eos {
+        (None, h + n_accepted as i64)
+    } else if n_accepted == drafted.len() {
+        // All drafts accepted — the target already processed the last one
+        // inside the verify batch, so the bonus token comes from its logits.
+        let mut bonus_logits = std::mem::take(&mut all_logits[drafted.len()]);
+        let bonus = sample_from(&distribution(&mut bonus_logits, sampling, recent)?, rng);
+        // Bring the draft's cache level with the target's: it never processed
+        // the final drafted token (propose() samples it without decoding it).
+        let last_drafted = drafted.last().map(|(t, _)| *t).unwrap_or(next_token);
+        let _ = draft.fwd.decode_one(last_drafted, &draft.model);
+        (Some(bonus), h + (n_accepted + 1) as i64)
+    } else {
+        let (p, q) = rejection.expect("rejection recorded");
+        let c = sample_correction(&p, &q, rng);
+        (Some(c), h + (n_accepted + 1) as i64)
+    };
+
+    // Keep only the seed + accepted tokens in both caches; the correction is
+    // processed by the next round (or the plain path).
+    fwd.kv.head = head_after;
+    draft.fwd.kv.head = head_after;
+
+    let mut tokens = Vec::with_capacity(n_accepted + 1);
+    tokens.push(next_token);
+    tokens.extend(accepted);
+    let next = correction.unwrap_or(next_token);
+    Ok(Some(SpecRound {
+        tokens,
+        next_token: next,
+        hit_eos,
+        draft_proposed: drafted.len(),
+        draft_accepted: n_accepted,
+    }))
 }
 
 // ── Core generation loop (shared by both entry points) ────────────────────────
@@ -143,7 +296,8 @@ fn run_generation(
     tok: &Tokenizer,
     cfg: &GenerateConfig,
 ) -> Result<GenerateStats, GenerateError> {
-    let (stats, _text, _ids) = run_generation_inner(turn_ids, fwd, model, tok, cfg, false, None)?;
+    let (stats, _text, _ids) =
+        run_generation_inner(turn_ids, fwd, model, tok, cfg, false, None, None)?;
     Ok(stats)
 }
 
@@ -156,8 +310,9 @@ pub fn run_generation_captured(
     model: &MappedModel,
     tok: &Tokenizer,
     cfg: &GenerateConfig,
+    spec: Option<&mut DraftSpec<'_>>,
 ) -> Result<(GenerateStats, String, Vec<u32>), GenerateError> {
-    run_generation_inner(turn_ids, fwd, model, tok, cfg, true, None)
+    run_generation_inner(turn_ids, fwd, model, tok, cfg, true, None, spec)
 }
 
 /// Same as run_generation_captured, but calls on_token for each decoded
@@ -169,9 +324,10 @@ pub fn run_generation_captured_streaming(
     tok: &Tokenizer,
     cfg: &GenerateConfig,
     on_token: &mut dyn FnMut(&str),
+    spec: Option<&mut DraftSpec<'_>>,
 ) -> Result<(GenerateStats, String, Vec<u32>), GenerateError> {
     let (stats, text, ids) =
-        run_generation_inner(turn_ids, fwd, model, tok, cfg, true, Some(on_token))?;
+        run_generation_inner(turn_ids, fwd, model, tok, cfg, true, Some(on_token), spec)?;
     Ok((stats, text, ids))
 }
 
@@ -203,6 +359,7 @@ fn json_mask_step(
     any
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_generation_inner(
     turn_ids: &[u32],
     fwd: &mut ForwardPass,
@@ -211,6 +368,7 @@ fn run_generation_inner(
     cfg: &GenerateConfig,
     quiet: bool,
     mut on_token: Option<&mut dyn FnMut(&str)>,
+    mut spec: Option<&mut DraftSpec<'_>>,
 ) -> Result<(GenerateStats, String, Vec<u32>), GenerateError> {
     if turn_ids.is_empty() {
         return Err(GenerateError::EmptyPrompt);
@@ -241,6 +399,15 @@ fn run_generation_inner(
     // Prefill appends at fwd.kv.head — existing history is preserved.
     let mut logits = fwd.prefill(turn_ids, model)?;
     let prompt_ms = prompt_t0.elapsed().as_secs_f64() * 1000.0;
+
+    // Keep the draft's cache in lockstep with the target's: same tokens, same
+    // absolute positions. A failure here just disables speculation for this
+    // call — the plain per-token path below never touches the draft.
+    if let Some(sp) = spec.as_mut() {
+        if sp.draft.fwd.prefill(turn_ids, &sp.draft.model).is_err() {
+            spec = None;
+        }
+    }
 
     let mut json_c = if cfg.json_mode {
         Some(crate::json::JsonConstraint::new())
@@ -281,12 +448,16 @@ fn run_generation_inner(
     let gen_t0 = Instant::now();
     let mut generated = 0usize;
     let mut generated_ids: Vec<u32> = Vec::new();
+    let mut draft_rounds = 0usize;
+    let mut draft_proposed = 0usize;
+    let mut draft_accepted = 0usize;
     let stdout = io::stdout();
     let mut text = String::new();
     if !quiet {
         println!();
     }
 
+    let mut spec_active = spec.is_some() && json_c.is_none();
     loop {
         if tok.is_eos(next_token) {
             break;
@@ -297,6 +468,67 @@ fn run_generation_inner(
         if fwd.kv.head >= n_ctx {
             break;
         } // cache full — stop gracefully
+
+        // ─── Speculative round: draft proposes, target verifies in one batch ───
+        if spec_active {
+            let mut ctx = RoundCtx {
+                fwd,
+                model,
+                tok,
+                sampling: &cfg.sampling,
+                recent: &recent_tokens,
+                rng: &mut rng,
+            };
+            let round = spec_round(&mut ctx, spec.as_mut().expect("spec active"), next_token)?;
+            match round {
+                Some(round) => {
+                    if !quiet && trace_enabled() {
+                        eprintln!(
+                            "[Z.1 DIAG] spec round: proposed={} accepted={} hit_eos={}",
+                            round.draft_proposed, round.draft_accepted, round.hit_eos
+                        );
+                    }
+                    draft_rounds += 1;
+                    draft_proposed += round.draft_proposed;
+                    draft_accepted += round.draft_accepted;
+                    let budget = cfg.max_new_tokens - generated;
+                    let mut hit_stop = round.hit_eos;
+                    for (n, &t) in round.tokens.iter().enumerate() {
+                        if n >= budget {
+                            break;
+                        }
+                        if tok.is_eos(t) {
+                            hit_stop = true;
+                            break; // EOS is never emitted
+                        }
+                        if let Some(piece) = tok.decode_one(t) {
+                            if let Some(cb) = on_token.as_deref_mut() {
+                                cb(&piece);
+                            }
+                            if quiet {
+                                text.push_str(&piece);
+                            } else {
+                                let mut handle = stdout.lock();
+                                handle.write_all(piece.as_bytes())?;
+                                handle.flush()?;
+                            }
+                        }
+                        generated_ids.push(t);
+                        recent_tokens.push(t);
+                        if recent_tokens.len() > 64 {
+                            recent_tokens.remove(0);
+                        }
+                        generated += 1;
+                    }
+                    if hit_stop || generated >= cfg.max_new_tokens {
+                        break;
+                    }
+                    next_token = round.next_token;
+                    continue;
+                }
+                None => spec_active = false, // capacity exhausted — plain path
+            }
+        }
 
         if let Some(piece) = tok.decode_one(next_token) {
             if let Some(cb) = on_token.as_deref_mut() {
@@ -340,6 +572,9 @@ fn run_generation_inner(
         generated_tokens: generated,
         prompt_ms,
         generate_ms,
+        draft_rounds,
+        draft_proposed,
+        draft_accepted,
     };
 
     if cfg.print_timing && !quiet {
@@ -644,6 +879,7 @@ mod tests {
             generated_tokens: 100,
             prompt_ms: 500.0,
             generate_ms: 71_000.0,
+        ..Default::default()
         };
         assert!((stats.tokens_per_second() - 100.0 / 71.0).abs() < 0.1);
     }

@@ -778,6 +778,30 @@ impl LlamaGraph {
     // ── Prefill: full prompt, local graph (rebuilt each call) ─────────────────
 
     pub fn forward(&mut self, model: &MappedModel, tokens: &[i32], pos: i32) -> Result<Vec<f32>> {
+        self.forward_impl(model, tokens, pos, false)
+    }
+
+    /// Forward over every position, returning per-position logits. Used by
+    /// speculative verification, which needs a target distribution at each
+    /// drafted position, not just the last.
+    pub fn forward_all(
+        &mut self,
+        model: &MappedModel,
+        tokens: &[i32],
+        pos: i32,
+    ) -> Result<Vec<Vec<f32>>> {
+        let flat = self.forward_impl(model, tokens, pos, true)?;
+        let n_vocab = self.hp.n_vocab as usize;
+        Ok(flat.chunks_exact(n_vocab).map(|c| c.to_vec()).collect())
+    }
+
+    fn forward_impl(
+        &mut self,
+        model: &MappedModel,
+        tokens: &[i32],
+        pos: i32,
+        project_all: bool,
+    ) -> Result<Vec<f32>> {
         let hp = &self.hp;
         let n_tokens = tokens.len() as i64;
         let tok_bytes = n_tokens as usize * 4;
@@ -1080,19 +1104,26 @@ impl LlamaGraph {
             .tensor("output.weight")
             .or_else(|| model.tensor("token_embd.weight"))
             .ok_or_else(|| anyhow::anyhow!("output.weight or token_embd.weight not found"))?;
-        // Slice out the final token's hidden state: cur is [n_embd, n_tokens]
-        let last = unsafe {
-            let row_bytes = ffi::ggml_element_size(cur) * hp.n_embd as usize;
-            ffi::ggml_view_2d(
-                ctx,
-                cur,
-                hp.n_embd,
-                1,
-                row_bytes,
-                row_bytes * (n_tokens as usize - 1),
-            )
+        // project_all=false runs only the final token's hidden state through
+        // the lm_head (prefill cost); true projects every position (speculative
+        // verification needs a distribution per position). cur is [n_embd,
+        // n_tokens]; the projection output is [n_vocab, n_positions].
+        let proj_in = if project_all {
+            cur
+        } else {
+            unsafe {
+                let row_bytes = ffi::ggml_element_size(cur) * hp.n_embd as usize;
+                ffi::ggml_view_2d(
+                    ctx,
+                    cur,
+                    hp.n_embd,
+                    1,
+                    row_bytes,
+                    row_bytes * (n_tokens as usize - 1),
+                )
+            }
         };
-        let logits = unsafe { ffi::ggml_mul_mat(ctx, lm_head, last) };
+        let logits = unsafe { ffi::ggml_mul_mat(ctx, lm_head, proj_in) };
         unsafe {
             ffi::ggml_set_output(logits);
             ffi::ggml_build_forward_expand(graph, logits);
@@ -1132,15 +1163,22 @@ impl LlamaGraph {
         self.kv.head = kv_len.min(self.kv.n_ctx);
 
         let n_vocab = hp.n_vocab as usize;
-        let mut out = vec![0.0f32; n_vocab];
+        let n_proj = if project_all { n_tokens as usize } else { 1 };
+        let mut out = vec![0.0f32; n_vocab * n_proj];
         unsafe {
-            ffi::ggml_backend_tensor_get(logits, out.as_mut_ptr() as *mut c_void, 0, n_vocab * 4);
+            ffi::ggml_backend_tensor_get(
+                logits,
+                out.as_mut_ptr() as *mut c_void,
+                0,
+                n_vocab * n_proj * 4,
+            );
         }
 
         // ── DIAGNOSTIC: argmax of prefill output (Z1_TRACE=1) ───────────────────
         if trace_enabled() {
+            let diag = &out[out.len() - n_vocab..];
             let (amax, mval) =
-                out.iter()
+                diag.iter()
                     .enumerate()
                     .fold(
                         (0usize, f32::MIN),

@@ -30,6 +30,8 @@ struct Args {
     threads: Option<usize>,
     port: Option<u16>,
     context_len: Option<usize>,
+    draft_model: Option<PathBuf>,
+    draft_tokens: Option<usize>,
     help: bool,
 }
 
@@ -93,6 +95,14 @@ fn parse_args() -> Args {
                 i += 1;
                 a.context_len = raw.get(i).and_then(|s| s.parse().ok());
             }
+            "--draft-model" => {
+                i += 1;
+                a.draft_model = raw.get(i).map(PathBuf::from);
+            }
+            "--draft-tokens" => {
+                i += 1;
+                a.draft_tokens = raw.get(i).and_then(|s| s.parse().ok());
+            }
             other => eprintln!("[Z.1] warning: unknown argument '{other}'"),
         }
         i += 1;
@@ -131,6 +141,10 @@ OPTIONS:
         --json               Constrain output to valid JSON
         --threads <N>        CPU threads [default: physical core count]
         --context-len <N>    KV cache context length [default: 4096]
+        --draft-model <path> Enable speculative decoding with a small draft
+                             model (same tokenizer family, e.g. a 0.5B draft
+                             for a 1.5B target)
+        --draft-tokens <N>   Tokens the draft proposes per round [default: 4]
     -h, --help               Print this help
 
 EXAMPLES:
@@ -138,6 +152,7 @@ EXAMPLES:
     qfz3 --chat
     qfz3 --bench
     qfz3 --serve --port 8080
+    qfz3 --chat --draft-model qwen2.5-0.5b-instruct-q4_k_m.gguf
     curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \\
       -d '{{"messages":[{{"role":"user","content":"Hello"}}]}}'
     qfz3 -m ai_playground/gemma-2-2b-it-abliterated.Q5_K_M.gguf -p "Explain RLHF"
@@ -286,8 +301,9 @@ fn main() {
     eprint!("[Z.1] Loading {} … ", model_path.display());
     let _ = io::stderr().flush();
 
-    let mut engine = match Engine::load_with_threads(
+    let mut engine = match Engine::load_with_draft(
         model_path.to_str().unwrap(),
+        args.draft_model.as_deref().and_then(|p| p.to_str()),
         context_len,
         None,
         args.threads,
@@ -303,6 +319,15 @@ fn main() {
     };
 
     apply_sampling_flags(&mut engine, &args);
+    if let Some(k) = args.draft_tokens {
+        engine.draft_tokens = k.max(1);
+    }
+    if engine.draft_info().0 {
+        eprintln!(
+            "[Z.1] speculative decoding ON — draft proposes {} tokens/round",
+            engine.draft_tokens
+        );
+    }
 
     let max_tokens = args.max_tokens.unwrap_or(512);
 
@@ -402,15 +427,22 @@ fn main() {
                     Some(k) => k.to_string(),
                     None => "off".to_string(),
                 };
+                let (has_draft, dk) = engine.draft_info();
                 println!(
                     "\nKV cache:  {used}/{cap} tokens ({:.0}% full)\n\
                      Sampling:  temp={}  top-p={}  top-k={top_k}  min-p={}  repeat-penalty={}\n\
+                     Speculative: {}\n\
                      Seed:      {}\n",
                     100.0 * used as f64 / cap.max(1) as f64,
                     s.temperature,
                     s.top_p,
                     s.min_p,
                     s.repeat_penalty,
+                    if has_draft {
+                        format!("on — draft proposes {dk} tokens/round")
+                    } else {
+                        "off (load a draft with --draft-model <path>)".to_string()
+                    },
                     engine
                         .seed
                         .map(|v| v.to_string())

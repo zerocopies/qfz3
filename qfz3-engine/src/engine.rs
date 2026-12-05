@@ -12,12 +12,13 @@ use std::path::PathBuf;
 
 use crate::generate::{
     build_chat_tokens_with_system, build_followup_chat_tokens, run_generation_captured,
-    run_generation_captured_streaming, GenerateConfig,
+    run_generation_captured_streaming, DraftSpec, GenerateConfig,
 };
 use crate::gguf::{GgufHeader, GgufValue};
 use crate::graph::ForwardPass;
 use crate::loader::MappedModel;
 use crate::logits::SamplingConfig;
+use crate::speculate::{DraftModel, DEFAULT_DRAFT_TOKENS};
 use crate::tokenizer::Tokenizer;
 
 /// Why generation stopped. Surfacing MaxTokens explicitly kills the
@@ -74,6 +75,12 @@ pub struct Engine {
     /// Authoritative mirror of the token ids currently held in the KV cache
     /// (kv.head == cache_ids.len() whenever generation is not in flight).
     cache_ids: Vec<u32>,
+    /// Optional small draft model for speculative decoding. Its KV cache
+    /// mirrors the target's (same absolute positions); run_prefixed keeps the
+    /// heads in lockstep.
+    draft: Option<DraftModel>,
+    /// Tokens the draft proposes per verify round.
+    pub draft_tokens: usize,
 }
 
 impl Engine {
@@ -91,6 +98,21 @@ impl Engine {
     /// the machine's physical core count.
     pub fn load_with_threads(
         model_path: &str,
+        context_len: usize,
+        system_prompt: Option<&str>,
+        n_threads: Option<usize>,
+    ) -> Result<Self, String> {
+        Self::load_with_draft(model_path, None, context_len, system_prompt, n_threads)
+    }
+
+    /// Like `load_with_threads`, but also loads an optional draft model for
+    /// speculative decoding (~2x CPU decode when the draft is a small sibling
+    /// with the same tokenizer, e.g. Qwen2.5-0.5B drafting for Qwen2.5-1.5B).
+    /// A draft that fails to load or is tokenizer-incompatible disables
+    /// speculation; the error is surfaced so the caller can decide.
+    pub fn load_with_draft(
+        model_path: &str,
+        draft_path: Option<&str>,
         context_len: usize,
         system_prompt: Option<&str>,
         n_threads: Option<usize>,
@@ -114,6 +136,11 @@ impl Engine {
         let fwd = ForwardPass::with_threads(&model, context_len as i64, n_threads)
             .map_err(|e| format!("forward pass: {}", e))?;
 
+        let draft = match draft_path {
+            Some(p) if !p.is_empty() => Some(DraftModel::load(p, &tokenizer, context_len, n_threads)?),
+            _ => None,
+        };
+
         Ok(Engine {
             fwd,
             tokenizer,
@@ -125,7 +152,17 @@ impl Engine {
             json_mode: false,
             turns: Vec::new(),
             cache_ids: Vec::new(),
+            draft,
+            draft_tokens: DEFAULT_DRAFT_TOKENS,
         })
+    }
+
+    /// Draft-model status for /stats: (loaded, proposed-per-round).
+    pub fn draft_info(&self) -> (bool, usize) {
+        (
+            self.draft.is_some(),
+            if self.draft.is_some() { self.draft_tokens } else { 0 },
+        )
     }
 
     /// Override sampling for all subsequent generations.
@@ -299,6 +336,10 @@ impl Engine {
         let lcp = longest_common_prefix(&self.cache_ids, &candidate);
         self.cache_ids.truncate(lcp);
         self.fwd.kv.head = lcp as i64;
+        // The draft's cache mirrors the target's — same rewind.
+        if let Some(d) = self.draft.as_mut() {
+            d.fwd.kv.head = lcp as i64;
+        }
 
         // Empty delta means the exact sequence is already cached; prefill needs
         // at least one token, so re-prefill the final one (idempotent — the
@@ -316,6 +357,15 @@ impl Engine {
             ..Default::default()
         };
 
+        let mut spec = self
+            .draft
+            .as_mut()
+            .filter(|_| !self.json_mode)
+            .map(|d| DraftSpec {
+                draft: d,
+                k: self.draft_tokens.max(1),
+            });
+        let spec = spec.as_mut();
         let result = if streaming {
             run_generation_captured_streaming(
                 delta,
@@ -324,9 +374,10 @@ impl Engine {
                 &self.tokenizer,
                 &cfg,
                 on_token.unwrap(),
+                spec,
             )
         } else {
-            run_generation_captured(delta, &mut self.fwd, &self.model, &self.tokenizer, &cfg)
+            run_generation_captured(delta, &mut self.fwd, &self.model, &self.tokenizer, &cfg, spec)
         };
 
         match result {
@@ -353,6 +404,9 @@ impl Engine {
     /// Clear conversation state (KV cache + turn history).
     pub fn reset(&mut self) {
         self.fwd.reset_kv();
+        if let Some(d) = self.draft.as_mut() {
+            d.fwd.reset_kv();
+        }
         self.turns.clear();
         self.cache_ids.clear();
     }
@@ -486,7 +540,7 @@ pub(crate) fn encode_conversation(
 // build_tokenizer_from_header mirrors main.rs::build_tokenizer; the extract_*
 // helpers below are copied VERBATIM from main.rs by the writer script.
 
-fn build_tokenizer_from_header(
+pub(crate) fn build_tokenizer_from_header(
     header: &GgufHeader,
 ) -> Result<Tokenizer, Box<dyn std::error::Error>> {
     let tokens: Vec<String> = extract_string_array(&header.metadata, "tokenizer.ggml.tokens")?;
