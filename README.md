@@ -74,9 +74,13 @@ target/release/qfz3-engine -m /path/to/model.gguf --chat
 ### Chat commands
 
 ```
+/help    — list all chat commands
+/stats   — KV cache usage, sampling settings, conversation state
 /reset   — clear conversation memory and KV cache
-/quit    — exit
+/quit    — exit (also /exit or Ctrl-D)
 ```
+
+Unknown `/` commands are caught with a hint instead of being sent to the model. Sampling knobs (temperature, top-p, top-k, min-p, repeat-penalty, seed, threads, context-len) are CLI flags — see the table above. Startup shows a dotted light-red→purple qfz3 logo on interactive terminals (plain text when piped or `NO_COLOR` is set).
 
 ### CLI flags
 

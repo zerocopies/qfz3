@@ -6,6 +6,8 @@ use qfz3_engine::engine::Engine;
 use qfz3_engine::gguf::GgufHeader;
 use qfz3_engine::server;
 
+mod banner;
+
 const DEFAULT_MODEL: &str = "ai_playground/qwen2.5-coder-3b-q4_K_M.gguf";
 
 #[derive(Debug, Default)]
@@ -103,6 +105,12 @@ Z.1 — Local LLM inference engine
 USAGE:
     qfz3 [OPTIONS]
 
+CHAT COMMANDS (interactive mode):
+    /help                    List chat commands
+    /stats                   KV cache usage, sampling settings, conversation state
+    /reset                   Clear conversation memory and KV cache
+    /quit                    Exit (also /exit or Ctrl-D)
+
 OPTIONS:
     -m, --model <path>       Path to GGUF model file [default: {DEFAULT_MODEL}]
     -p, --prompt <text>      Single-shot prompt (non-interactive)
@@ -168,8 +176,13 @@ fn main() {
     if args.help
         || (!args.chat && !args.bench && !args.dump && !args.serve && args.prompt.is_none())
     {
+        banner::print_logo();
         print_help();
         return;
+    }
+
+    if args.chat || args.serve {
+        banner::print_logo();
     }
 
     let model_path = args
@@ -274,7 +287,7 @@ fn main() {
     if args.chat {
         // Interactive chat
         println!("[Z.1] Interactive chat — type your message, Enter to send.");
-        println!("[Z.1] /reset = new conversation, /quit = exit\n");
+        println!("[Z.1] /help = all commands  |  /reset = new conversation  |  /quit = exit\n");
 
         let stdin = io::stdin();
         loop {
@@ -292,6 +305,41 @@ fn main() {
             if trimmed.is_empty() {
                 continue;
             }
+            if trimmed == "/help" {
+                println!(
+                    "\nCommands:\n  \
+                     /help    — this list\n  \
+                     /stats   — KV cache usage, sampling settings, conversation state\n  \
+                     /reset   — clear conversation memory and KV cache\n  \
+                     /quit    — exit (also /exit or Ctrl-D)\n\n\
+                     Sampling knobs (temperature, top-p, top-k, min-p, repeat-penalty, \
+                     seed, threads, context-len) are set as CLI flags — run `qfz3 --help`.\n"
+                );
+                continue;
+            }
+            if trimmed == "/stats" {
+                let (used, cap) = engine.kv_usage();
+                let s = &engine.sampling;
+                let top_k = match s.top_k {
+                    Some(k) => k.to_string(),
+                    None => "off".to_string(),
+                };
+                println!(
+                    "\nKV cache:  {used}/{cap} tokens ({:.0}% full)\n\
+                     Sampling:  temp={}  top-p={}  top-k={top_k}  min-p={}  repeat-penalty={}\n\
+                     Seed:      {}\n",
+                    100.0 * used as f64 / cap.max(1) as f64,
+                    s.temperature,
+                    s.top_p,
+                    s.min_p,
+                    s.repeat_penalty,
+                    engine
+                        .seed
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "random (time-based)".to_string()),
+                );
+                continue;
+            }
             if trimmed == "/reset" {
                 engine.reset();
                 eprintln!("[Z.1] Conversation reset.");
@@ -300,6 +348,10 @@ fn main() {
             if trimmed == "/quit" || trimmed == "/exit" {
                 println!("[Z.1] Goodbye.");
                 break;
+            }
+            if trimmed.starts_with('/') {
+                eprintln!("[Z.1] unknown command '{trimmed}' — /help lists commands");
+                continue;
             }
 
             print!("Z.1:  ");
