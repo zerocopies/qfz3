@@ -79,6 +79,8 @@ pub struct GenerateConfig {
     pub chat_template: bool,
     /// Fixed RNG seed for reproducible sampling. None = seed from system time.
     pub seed: Option<u64>,
+    /// Constrain output to structurally valid JSON (see json.rs).
+    pub json_mode: bool,
 }
 
 impl Default for GenerateConfig {
@@ -91,6 +93,7 @@ impl Default for GenerateConfig {
             add_bos: true,
             chat_template: true,
             seed: None,
+            json_mode: false,
         }
     }
 }
@@ -172,6 +175,34 @@ pub fn run_generation_captured_streaming(
     Ok((stats, text, ids))
 }
 
+/// Mask logits of tokens that would break the JSON grammar to -inf. Returns
+/// false when nothing survives (vocabulary can't continue the JSON) — the
+/// caller then samples unconstrained rather than poisoning the softmax.
+fn json_mask_step(
+    constraint: &mut crate::json::JsonConstraint,
+    logits: &mut [f32],
+    token_texts: &[Option<String>],
+    tok: &Tokenizer,
+) -> bool {
+    let mut any = false;
+    for (id, l) in logits.iter_mut().enumerate() {
+        let keep = if tok.is_eos(id as u32) {
+            constraint.is_complete()
+        } else {
+            match token_texts.get(id).and_then(|t| t.as_deref()) {
+                Some(text) => constraint.accepts(text),
+                None => false,
+            }
+        };
+        if keep {
+            any = true;
+        } else {
+            *l = f32::NEG_INFINITY;
+        }
+    }
+    any
+}
+
 fn run_generation_inner(
     turn_ids: &[u32],
     fwd: &mut ForwardPass,
@@ -211,9 +242,34 @@ fn run_generation_inner(
     let mut logits = fwd.prefill(turn_ids, model)?;
     let prompt_ms = prompt_t0.elapsed().as_secs_f64() * 1000.0;
 
+    let mut json_c = if cfg.json_mode {
+        Some(crate::json::JsonConstraint::new())
+    } else {
+        None
+    };
+    let token_texts: Vec<Option<String>> = if json_c.is_some() {
+        (0..tok.vocab_size())
+            .map(|i| tok.decode_one(i as u32))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut rng = cfg.seed.filter(|&s| s != 0).unwrap_or_else(rng_seed_from_time);
     let mut recent_tokens: Vec<u32> = Vec::new();
+
+    if let Some(c) = json_c.as_mut() {
+        let mut masked = logits.clone();
+        if json_mask_step(c, &mut masked, &token_texts, tok) {
+            logits = masked;
+        }
+    }
     let mut next_token = sample_token(&mut logits, &cfg.sampling, &recent_tokens, &mut rng)?;
+    if let Some(c) = json_c.as_mut() {
+        if let Some(text) = tok.decode_one(next_token) {
+            c.advance(&text);
+        }
+    }
     if !quiet && trace_enabled() {
         eprintln!(
             "[Z.1 DEBUG] first token id: {} decode: {:?}",
@@ -264,7 +320,18 @@ fn run_generation_inner(
         logits = fwd.decode_one(next_token, model)?;
         generated += 1;
 
+        if let Some(c) = json_c.as_mut() {
+            let mut masked = logits.clone();
+            if json_mask_step(c, &mut masked, &token_texts, tok) {
+                logits = masked;
+            }
+        }
         next_token = sample_token(&mut logits, &cfg.sampling, &recent_tokens, &mut rng)?;
+        if let Some(c) = json_c.as_mut() {
+            if let Some(text) = tok.decode_one(next_token) {
+                c.advance(&text);
+            }
+        }
     }
 
     let generate_ms = gen_t0.elapsed().as_secs_f64() * 1000.0;

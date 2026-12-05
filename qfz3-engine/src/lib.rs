@@ -3,6 +3,7 @@ pub mod generate;
 pub mod ggml_ffi;
 pub mod gguf;
 pub mod graph;
+pub mod json;
 pub mod loader;
 pub mod logits;
 pub mod mapper;

@@ -26,6 +26,7 @@ struct Args {
     min_p: Option<f32>,
     repeat_penalty: Option<f32>,
     seed: Option<u64>,
+    json: bool,
     threads: Option<usize>,
     port: Option<u16>,
     context_len: Option<usize>,
@@ -79,6 +80,7 @@ fn parse_args() -> Args {
                 i += 1;
                 a.seed = raw.get(i).and_then(|s| s.parse().ok());
             }
+            "--json" => a.json = true,
             "--threads" => {
                 i += 1;
                 a.threads = raw.get(i).and_then(|s| s.parse().ok());
@@ -126,6 +128,7 @@ OPTIONS:
         --min-p <f>          Min-p sampling threshold [default: 0 (off)]
         --repeat-penalty <f> Repetition penalty [default: 1.1]
         --seed <N>           Fixed RNG seed for reproducible output
+        --json               Constrain output to valid JSON
         --threads <N>        CPU threads [default: physical core count]
         --context-len <N>    KV cache context length [default: 4096]
     -h, --help               Print this help
@@ -226,6 +229,9 @@ fn apply_sampling_flags(engine: &mut Engine, args: &Args) {
     }
     engine.set_sampling(sampling);
     engine.set_seed(args.seed);
+    if args.json {
+        engine.set_json_mode(true);
+    }
 }
 
 fn main() {
@@ -356,6 +362,7 @@ fn main() {
 
     if args.chat {
         // Interactive chat
+        let mut engine_json_mode = args.json;
         println!("[Z.1] Interactive chat — type your message, Enter to send.");
         println!("[Z.1] /help = all commands  |  /reset = new conversation  |  /quit = exit\n");
 
@@ -380,6 +387,7 @@ fn main() {
                     "\nCommands:\n  \
                      /help    — this list\n  \
                      /stats   — KV cache usage, sampling settings, conversation state\n  \
+                     /json    — toggle JSON-constrained output (/json on, /json off)\n  \
                      /reset   — clear conversation memory and KV cache\n  \
                      /quit    — exit (also /exit or Ctrl-D)\n\n\
                      Sampling knobs (temperature, top-p, top-k, min-p, repeat-penalty, \
@@ -407,6 +415,20 @@ fn main() {
                         .seed
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "random (time-based)".to_string()),
+                );
+                continue;
+            }
+            if trimmed == "/json" || trimmed == "/json on" || trimmed == "/json off" {
+                let on = match trimmed.as_str() {
+                    "/json on" => true,
+                    "/json off" => false,
+                    _ => !engine_json_mode,
+                };
+                engine.set_json_mode(on);
+                engine_json_mode = on;
+                eprintln!(
+                    "[Z.1] JSON-constrained output {}",
+                    if on { "ON — replies will be valid JSON" } else { "OFF" }
                 );
                 continue;
             }

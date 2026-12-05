@@ -5,6 +5,9 @@
 //!   GET  /v1/models             — loaded model descriptor
 //!   POST /v1/chat/completions   — chat completion (JSON or SSE stream)
 //!
+//! `response_format: {"type": "json_object"}` constrains the reply to
+//! structurally valid JSON via grammar masking (see json.rs).
+//!
 //! The API is stateless in the OpenAI sense: every request carries the full
 //! message list. But the engine is not — the prefix KV cache matches the
 //! resent conversation against the cached one and prefills only the new tail,
@@ -45,6 +48,13 @@ struct ChatCompletionRequest {
     min_p: Option<f32>,
     repeat_penalty: Option<f32>,
     seed: Option<u64>,
+    response_format: Option<ResponseFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResponseFormat {
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -270,6 +280,9 @@ fn handle_chat_completions(
     let messages = to_conversation(&req.messages);
 
     apply_sampling_overrides(engine, &req);
+    if let Some(rf) = &req.response_format {
+        engine.set_json_mode(rf.kind == "json_object");
+    }
     let max_tokens = req.max_tokens.unwrap_or(512);
 
     if !req.stream {

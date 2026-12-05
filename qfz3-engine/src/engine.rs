@@ -67,6 +67,8 @@ pub struct Engine {
     pub sampling: SamplingConfig,
     /// Fixed RNG seed for reproducible sampling. None = seed from system time.
     pub seed: Option<u64>,
+    /// JSON-constrained decoding (see json.rs).
+    json_mode: bool,
     /// Chat history in cache order: one record per completed framing + reply.
     turns: Vec<TurnRecord>,
     /// Authoritative mirror of the token ids currently held in the KV cache
@@ -120,6 +122,7 @@ impl Engine {
             context_len,
             sampling: SamplingConfig::default(),
             seed: None,
+            json_mode: false,
             turns: Vec::new(),
             cache_ids: Vec::new(),
         })
@@ -144,6 +147,12 @@ impl Engine {
     /// from system time on each generation.
     pub fn set_seed(&mut self, seed: Option<u64>) {
         self.seed = seed;
+    }
+
+    /// Constrain generations to structurally valid JSON. Also holds EOS back
+    /// until the JSON is complete, forcing open brackets/strings to close.
+    pub fn set_json_mode(&mut self, on: bool) {
+        self.json_mode = on;
     }
 
     /// Token ids framing a new user turn: the first turn carries BOS + the
@@ -303,6 +312,7 @@ impl Engine {
             seed: self.seed,
             context_len: self.context_len,
             print_timing: false,
+            json_mode: self.json_mode,
             ..Default::default()
         };
 

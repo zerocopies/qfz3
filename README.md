@@ -27,6 +27,7 @@ Most local inference tools are **wrappers around llama.cpp**. qfz3 is **not**. I
 - **Prefix KV cache** — the KV cache is append-only with absolute positions, so any prefix of the cached conversation stays valid. Each turn computes the longest common prefix between the cache and the next prompt, truncates the cache head to it, and prefills only the delta — multi-turn time-to-first-token drops from O(history) to O(new tokens). Eviction rides the same mechanism: when the window fills, the oldest turns are dropped and the kept turns are *reconstructed* from exact recorded token ids — which usually still matches a prefix of the cache, so eviction reuses cached KV instead of re-prefilling from scratch.
 - **Real multi-turn with sliding-window eviction** — conversation state (KV cache + turn records) persists across turns; follow-up messages append rather than reprocessing history from scratch. When a conversation grows past the context window, the oldest turns are evicted and the sequence is rebuilt from what remains, instead of hard-failing once the window fills up.
 - **Thread count pinned to physical cores** — the ggml CPU backend is pinned to the machine's *physical* core count (detected at runtime from the kernel's CPU topology on Linux, falling back to logical parallelism) rather than left at ggml's default, which can pick the hyperthreaded count. Override with `--threads N`. Benchmarked ~6-9% faster decode in back-to-back A/B runs; see `graph.rs` for the measurement.
+- **Grammar-constrained (JSON) sampling** — `--json` / `/json` / `response_format: json_object` mask tokens against a JSON prefix validator before sampling: structure (objects, arrays, strings, escapes, literals) is strict, EOS is held until the JSON is complete, and the mask drops itself rather than NaN-ing if the vocabulary can't continue.
 - **OpenAI-compatible local server** — `--serve` exposes `POST /v1/chat/completions` (JSON or SSE streaming), `GET /v1/models`, and `GET /health` on `127.0.0.1` only, so anything that speaks the OpenAI API can use qfz3 as a drop-in local backend.
 
 ---
@@ -76,6 +77,7 @@ target/release/qfz3-engine -m /path/to/model.gguf --chat
 ```
 /help    — list all chat commands
 /stats   — KV cache usage, sampling settings, conversation state
+/json    — toggle JSON-constrained output (/json on, /json off)
 /reset   — clear conversation memory and KV cache
 /quit    — exit (also /exit or Ctrl-D)
 ```
@@ -100,6 +102,7 @@ Run with no arguments on an interactive terminal and you get the dotted light-re
     --min-p <f>          Min-p sampling threshold [default: 0 (off)]
     --repeat-penalty <f> Repetition penalty [default: 1.1]
     --seed <N>           Fixed RNG seed for reproducible output
+    --json               Constrain output to valid JSON
     --threads <N>        CPU threads [default: physical core count]
     --context-len <N>    KV cache context length [default: 4096]
 ```
@@ -121,7 +124,7 @@ curl -sN http://127.0.0.1:8080/v1/chat/completions \
 
 `GET /stats` reports process-lifetime counters — uptime, requests served, tokens generated, last decode tok/s, and KV-cache occupancy — from any HTTP client.
 
-Per-request sampling overrides (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`) are honored in the request body. The API is stateless in the OpenAI sense — send the full message list each time — but the engine is not: the prefix KV cache matches the resent conversation against the cached one and prefills only the new tail, so repeated multi-turn requests pay prefill for their delta, not the whole history. The server binds `127.0.0.1` only — it is a local endpoint, not a network service.
+Per-request sampling overrides (`temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `seed`) are honored in the request body, and `"response_format": {"type": "json_object"}` constrains the reply to structurally valid JSON via grammar masking — tokens that would break the JSON grammar are masked before sampling, and EOS is held back until the JSON is complete so open brackets and strings are always closed. The API is stateless in the OpenAI sense — send the full message list each time — but the engine is not: the prefix KV cache matches the resent conversation against the cached one and prefills only the new tail, so repeated multi-turn requests pay prefill for their delta, not the whole history. The server binds `127.0.0.1` only — it is a local endpoint, not a network service.
 
 ---
 
